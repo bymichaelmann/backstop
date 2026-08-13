@@ -25,7 +25,7 @@ const config: HardhatUserConfig = {
     },
     cc3: {
       url: CC3_RPC,
-      chainId: 101519,
+      chainId: 102031,
       accounts: PRIVATE_KEY ? [PRIVATE_KEY] : [],
     },
   },

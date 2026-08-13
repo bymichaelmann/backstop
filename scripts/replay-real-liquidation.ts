@@ -94,8 +94,16 @@ async function main() {
     cc3,
   );
   try {
-    const merkleProof = { root: proof.merkleProof.root, siblings: proof.merkleProof.siblings };
-    const continuityProof = proof.continuityProof;
+    // ethers v6 requires ARRAY form for unnamed tuple components (object form
+    // throws "cannot use object value with unnamed components").
+    const merkleProof = [
+      proof.merkleProof.root,
+      proof.merkleProof.siblings.map((s) => [s.hash, s.isLeft]),
+    ] as const;
+    const continuityProof = [
+      proof.continuityProof.lowerEndpointDigest,
+      proof.continuityProof.roots,
+    ] as const;
     const [ok, idx] = await Promise.all([
       verifier.verify(proof.chainKey, proof.headerNumber, proof.txBytes, merkleProof, continuityProof),
       verifier.calculateTxIndex(merkleProof),
@@ -126,8 +134,8 @@ async function main() {
       proof.chainKey,
       proof.headerNumber,
       proof.txBytes,
-      { root: proof.merkleProof.root, siblings: proof.merkleProof.siblings },
-      proof.continuityProof,
+      [proof.merkleProof.root, proof.merkleProof.siblings.map((s) => [s.hash, s.isLeft])],
+      [proof.continuityProof.lowerEndpointDigest, proof.continuityProof.roots],
     );
     const rc = await tx.wait();
     console.log(`    verifyAndEmit tx ${tx.hash} (status ${rc?.status})`);

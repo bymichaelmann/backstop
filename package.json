@@ -29,7 +29,7 @@
     "replay": "hardhat run scripts/replay-real-liquidation.ts",
     "demo": "hardhat run scripts/demo.ts",
     "typechain": "hardhat typechain",
-    "lint:check": "grep -rn 'github.com/michaelmann/' . --exclude-dir=node_modules --exclude-dir=.git || true"
+    "lint:check": "grep -rn 'github.com/'\"michaelmann\" . --exclude-dir=node_modules --exclude-dir=.git || true"
   },
   "engines": {
     "node": ">=20"

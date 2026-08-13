@@ -1,0 +1,52 @@
+{
+  "name": "backstop",
+  "version": "0.1.0",
+  "description": "Backstop — decentralized deposit insurance for DeFi lending. Attestcoin-proven on-chain events trigger payouts from an underwriter pool. No oracle, no committee, no vote.",
+  "author": "Michael Mann <michaelmann@disroot.org>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bymichaelmann/backstop.git"
+  },
+  "homepage": "https://github.com/bymichaelmann/backstop",
+  "bugs": {
+    "url": "https://github.com/bymichaelmann/backstop/issues"
+  },
+  "keywords": [
+    "creditcoin",
+    "attestcoin",
+    "universal-smart-contracts",
+    "deposit-insurance",
+    "defi",
+    "aave",
+    "proof-of-inclusion"
+  ],
+  "scripts": {
+    "compile": "hardhat compile",
+    "test": "hardhat test",
+    "test:deterministic": "hardhat test test/*.test.ts",
+    "deploy": "hardhat run scripts/deploy.ts",
+    "replay": "hardhat run scripts/replay-real-liquidation.ts",
+    "demo": "hardhat run scripts/demo.ts",
+    "typechain": "hardhat typechain",
+    "lint:check": "grep -rn 'github.com/michaelmann/' . --exclude-dir=node_modules --exclude-dir=.git || true"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@gluwa/usc-contracts": "0.1.2",
+    "@gluwa/usc-sdk": "0.18.0",
+    "dotenv": "^16.4.5",
+    "ethers": "^6.14.0"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-toolbox": "6.1.2",
+    "@typechain/ethers-v6": "^0.5.1",
+    "@typechain/hardhat": "^9.1.0",
+    "hardhat": "2.29.0",
+    "ts-node": "^10.9.2",
+    "typechain": "^8.3.2",
+    "typescript": "^5.5.4"
+  }
+}

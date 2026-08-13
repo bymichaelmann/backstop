@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build artifacts
+artifacts/
+cache/
+coverage/
+coverage.json
+dist/
+typechain-types/
+
+# Secrets & local env
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+npm-debug.log*
+
+# Web
+web/node_modules/
+web/dist/
+
+# OS
+.DS_Store
+*.tsbuildinfo

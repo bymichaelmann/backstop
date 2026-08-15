@@ -9,8 +9,17 @@
  */
 import { expect } from "chai";
 import { ethers } from "hardhat";
-import { Signer, AbiCoder, keccak256, toUtf8Bytes } from "ethers";
-import { Backstop, InsuredVault, MockUSD, MockReentrantPoolToken__factory, MockVerifier } from "../typechain-types";
+import { Signer, AbiCoder, keccak256, toUtf8Bytes, getAddress } from "ethers";
+import {
+  Backstop,
+  InsuredVault,
+  MockUSD,
+  MockAavePool__factory,
+  MockAToken__factory,
+  MockReentrantPoolToken__factory,
+  MockVerifier,
+  InsuredVault__factory,
+} from "../typechain-types";
 
 import {
   encodeEvmTransaction,
@@ -29,6 +38,7 @@ import {
   AAVE_SEPOLIA_POOL,
   SEPOLIA_USDC,
   POLICY_ID,
+  policyIdOf,
 } from "./helpers";
 
 const ONE = 1_000_000n; // 1 "dollar" in 6-decimals
@@ -566,6 +576,26 @@ describe("claimSurrender (Attested Surrender Receipts)", () => {
       await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 100_000n * ONE);
     }
 
+    /** Deploy a second InsuredVault + register a second market keyed by `debtAsset` (own policyId). */
+    async function registerSecondMarket(debtAsset: string): Promise<string> {
+      const [deployer] = await ethers.getSigners();
+      const pool2 = await new MockAavePool__factory(deployer).deploy(await usd.getAddress());
+      await pool2.waitForDeployment();
+      const aToken2 = MockAToken__factory.connect(await pool2.aToken(), deployer);
+      const policy2 = policyIdOf(CHAIN_KEY, AAVE_SEPOLIA_POOL, debtAsset);
+      const vault2 = await new InsuredVault__factory(deployer).deploy(
+        await pool2.getAddress(),
+        await usd.getAddress(),
+        await aToken2.getAddress(),
+        policy2,
+        0, // eligibilityDelayBlocks — demo value
+      );
+      await vault2.waitForDeployment();
+      await pool2.setVault(await vault2.getAddress());
+      await backstop.registerMarket(debtAsset, CHAIN_KEY, AAVE_SEPOLIA_POOL, await vault2.getAddress(), policy2);
+      return await vault2.getAddress();
+    }
+
     it("#3: a foreign emitter's log with the SAME DeficitCreated signature is skipped, not fatal (no DoS)", async () => {
       await fundedMarket();
       const before = await backstop.eventCount();
@@ -594,7 +624,7 @@ describe("claimSurrender (Attested Surrender Receipts)", () => {
       expect(ev.amountCreated).to.equal(1_000n);
     });
 
-    it("#2: two DeficitCreated for the SAME debtAsset in one tx create exactly ONE event", async () => {
+    it("#2: two DeficitCreated for the SAME debtAsset in one tx create ONE AGGREGATED event", async () => {
       await fundedMarket();
       const before = await backstop.eventCount();
       const txBytes = encodeEvmTransaction({
@@ -614,10 +644,111 @@ describe("claimSurrender (Attested Surrender Receipts)", () => {
         proof.continuityProof.roots,
       );
 
-      expect(await backstop.eventCount()).to.equal(BigInt(before) + 1n); // the second is skipped
+      expect(await backstop.eventCount()).to.equal(BigInt(before) + 1n); // ONE event, AGGREGATED
       const ev = await backstop.coverageEvent(before);
-      expect(ev.amountCreated).to.equal(1_000n); // the FIRST deficit wins
-      expect(ev.coveredAmount).to.equal(1_000n);
+      expect(ev.amountCreated).to.equal(1_500n); // 1000 + 500 — NOT the first-wins skip
+      expect(ev.coveredAmount).to.equal(1_500n); // min(Σamounts, avail) with avail >> sum
+    });
+
+    it("#G2a: same-asset aggregation bars ALL borrowers — the SECOND borrower (B) cannot claim as owner or payoutAddr", async () => {
+      await fundedMarket();
+      const before = await backstop.eventCount();
+      const borrowerSmall = await signers[7].getAddress(); // A (first DeficitCreated log)
+      const borrowerBig = await borrower.getAddress(); // B (second DeficitCreated log)
+      const txBytes = encodeEvmTransaction({
+        logs: [
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, borrowerSmall, SEPOLIA_USDC, 1_000n),
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, borrowerBig, SEPOLIA_USDC, 500n),
+        ],
+      });
+      const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 3);
+      await backstop.connect(signers[0]).submitDeficitProof(
+        CHAIN_KEY,
+        proof.txHeight,
+        proof.txBytes,
+        proof.merkleProof.root,
+        proof.merkleProof.siblings,
+        proof.continuityProof.lowerEndpointDigest,
+        proof.continuityProof.roots,
+      );
+
+      const eventId = Number(before);
+      const ev = await backstop.coverageEvent(eventId);
+      expect(ev.amountCreated).to.equal(1_500n); // aggregated
+
+      // (6) sOwner == B (the SECOND borrower) → barred
+      const a = await depositorA.getAddress();
+      const proofOwnerB = await surrenderProof({ eventId, owner: borrowerBig, payoutAddr: a });
+      await expect(claimSurrenderFor(depositorA, eventId, proofOwnerB)).to.be.revertedWith(
+        "Backstop: no matching surrender",
+      );
+
+      // (6b) payoutAddr == B (the SECOND borrower) → barred
+      const proofPayoutB = await surrenderProof({ eventId, owner: a, payoutAddr: borrowerBig, txIndex: 2 });
+      await expect(claimSurrenderFor(depositorA, eventId, proofPayoutB)).to.be.revertedWith(
+        "Backstop: no matching surrender",
+      );
+
+      const after = await backstop.coverageEvent(eventId);
+      expect(after.totalSurrendered).to.equal(0n);
+    });
+
+    it("#G2b: per-asset replay key — an asset with zero coverage is skipped WITHOUT consuming its key and the SAME tx can be re-submitted later", async () => {
+      // market X (SEPOLIA_USDC) funded with plenty of coverage
+      await fundedMarket();
+      // market Y (second debt asset) registered with ZERO coverage
+      const assetY = getAddress("0x9999999999999999999999999999999999999999");
+      await registerSecondMarket(assetY);
+
+      const before = await backstop.eventCount();
+      const txBytes = encodeEvmTransaction({
+        logs: [
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 1_000n), // X: covered
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, await signers[7].getAddress(), assetY, 500n), // Y: zero coverage now
+        ],
+      });
+      const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 3);
+
+      // first submit: X gets an event, Y is skipped (its per-asset key is NOT set)
+      await backstop.connect(signers[0]).submitDeficitProof(
+        CHAIN_KEY,
+        proof.txHeight,
+        proof.txBytes,
+        proof.merkleProof.root,
+        proof.merkleProof.siblings,
+        proof.continuityProof.lowerEndpointDigest,
+        proof.continuityProof.roots,
+      );
+      expect(await backstop.eventCount()).to.equal(BigInt(before) + 1n);
+      const evX = await backstop.coverageEvent(before);
+      expect(evX.debtAsset).to.equal(SEPOLIA_USDC);
+      expect(evX.amountCreated).to.equal(1_000n);
+      expect(evX.coveredAmount).to.equal(1_000n);
+
+      // fund market Y
+      const uwY = await signers[6].getAddress();
+      await fundUnderwriter(usd, backstop, uwY, 10_000n * ONE);
+      await backstop.connect(signers[6]).underwrite(assetY, 10_000n * ONE);
+
+      // RE-submit the SAME tx → Y's event is created, X is NOT duplicated
+      await backstop.connect(signers[0]).submitDeficitProof(
+        CHAIN_KEY,
+        proof.txHeight,
+        proof.txBytes,
+        proof.merkleProof.root,
+        proof.merkleProof.siblings,
+        proof.continuityProof.lowerEndpointDigest,
+        proof.continuityProof.roots,
+      );
+      expect(await backstop.eventCount()).to.equal(BigInt(before) + 2n); // exactly ONE more
+      const evY = await backstop.coverageEvent(before + 1n);
+      expect(evY.debtAsset).to.equal(assetY);
+      expect(evY.amountCreated).to.equal(500n);
+      expect(evY.coveredAmount).to.equal(500n);
+      // X still has exactly ONE event
+      const evXafter = await backstop.coverageEvent(before);
+      expect(evXafter.amountCreated).to.equal(1_000n);
+      expect(evXafter.coveredAmount).to.equal(1_000n);
     });
   });
 

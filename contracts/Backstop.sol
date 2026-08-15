@@ -147,13 +147,14 @@ contract Backstop {
         uint64 height; // snapshot block: the deficit transaction's block
         uint64 txIndex; // + height → unique deficit identity
         address debtAsset;
-        address deficitUser; // the borrower — structurally barred from claiming
+        address deficitUser; // PRIMARY borrower (first deficit log) — informational; see isDeficitUser for the full bar set
         uint256 amountCreated; // the deficit amount reported by Aave
         uint256 coveredAmount; // what Backstop committed (capped by available coverage)
         uint256 claimedAmount; // distributed so far
         uint256 totalSurrendered; // W, frozen at finalize
         uint256 expiryBlock;
         bool finalized;
+        mapping(address => bool) isDeficitUser; // ALL borrowers aggregated into this event — barred from claiming (owner + payoutAddr)
         SurrenderRecord[] surrenders; // for the finalize sweep
     }
 
@@ -167,13 +168,17 @@ contract Backstop {
     /// @notice underwriter => debtAsset => position.
     mapping(address => mapping(address => Underwriter)) public underwriters;
 
-    /// @notice Replay protection for proven deficit queries:
-    ///         keccak256(abi.encode(chainKey, keccak256(encodedTransaction))) — intrinsic to the
-    ///         transaction bytes, so the same tx can never be processed twice.
+    /// @notice Replay protection for proven deficit queries — PER-ASSET key:
+    ///         keccak256(abi.encode(chainKey, keccak256(encodedTransaction), debtAsset)) — intrinsic
+    ///         to the (tx, asset), so distinct assets are independent and an asset skipped for lack
+    ///         of coverage stays re-submittable later (a genuine deficit is never dropped by an
+    ///         unrelated co-log).
     mapping(bytes32 => bool) public processedQueries;
 
     /// @notice Replay protection for surrendered receipts: nullifier => claimed (contract-level,
-    ///         NOT per-event — a receipt is claimable exactly once, ever).
+    ///         NOT per-event — a receipt is claimable exactly once, ever). The key is
+    ///         keccak256(abi.encode(chainKey, nullifier)); use `isSurrenderProcessed` (the public
+    ///         mapping getter exposes the raw key, not the nullifier).
     mapping(bytes32 => bool) public processedSurrenders;
 
     /// @notice Σ over all markets of open-event covered amounts (I5 — replaces the O(events) loop).
@@ -372,50 +377,64 @@ contract Backstop {
 
         uint64 txIndex = _verifyTx(chainKey, blockHeight, encodedTransaction, merkleRoot, siblings, lowerEndpointDigest, continuityRoots);
 
-        // Intrinsic replay key: bound to the transaction bytes themselves, so the same tx can
-        // never be processed twice even if the prover re-serves it at a different index.
-        // Set before the loop; if the loop reverts the whole tx reverts (state rolls back), so
-        // setting it early is safe.
-        bytes32 queryKey = keccak256(abi.encode(chainKey, keccak256(encodedTransaction)));
-        require(!processedQueries[queryKey], "Backstop: already processed");
-        processedQueries[queryKey] = true;
-
         EvmV1Decoder.ReceiptFields memory receipt = _decodeReceipt(encodedTransaction);
         EvmV1Decoder.LogEntry[] memory logs = EvmV1Decoder.getLogsByEventSignature(receipt, DEFICIT_CREATED_SIG);
         require(logs.length > 0, "Backstop: no DeficitCreated event");
 
-        // #2: como máximo UN CoverageEvent por debtAsset por tx, para que (height,txIndex,policyId)
-        // sea una identidad de déficit ÚNICA. Se trackean los assets ya cubiertos en ESTA llamada.
-        address[] memory coveredAssets = new address[](logs.length);
-        uint256 coveredAssetsLen = 0;
+        bytes32 txHash = keccak256(encodedTransaction); // intrinsic to the tx bytes
+
+        // Aggregate all same-asset deficits in THIS tx into ONE event (full amount, all borrowers
+        // barred), and use a PER-ASSET replay key so an asset skipped for lack of coverage stays
+        // re-submittable later and a genuine deficit is never dropped by an unrelated co-log.
+        address[] memory seenAssets = new address[](logs.length);
+        uint256[] memory seenEventIds = new uint256[](logs.length);
+        uint256 seenLen = 0;
         bool any = false;
 
         for (uint256 i = 0; i < logs.length; i++) {
             EvmV1Decoder.LogEntry memory log = logs[i];
-            if (log.address_ != sourcePool) continue;          // #3: saltear emisores ajenos (sin DoS)
-            if (log.topics.length < 3) continue;               // saltear malformados
+            if (log.address_ != sourcePool) continue;          // skip foreign emitters (no DoS)
+            if (log.topics.length < 3) continue;               // skip malformed
             address deficitUser = address(uint160(uint256(log.topics[1])));
             address debtAsset = address(uint160(uint256(log.topics[2])));
             uint256 amountCreated = abi.decode(log.data, (uint256));
-            if (amountCreated == 0) continue;                  // saltear déficit cero
+            if (amountCreated == 0) continue;                  // skip zero deficit
 
             Market storage m = markets[debtAsset];
-            if (!m.registered) continue;                       // saltear mercado no registrado (sin DoS)
+            if (!m.registered) continue;                       // skip unregistered market (no DoS)
             if (m.chainKey != chainKey) continue;
             if (m.sourcePool != sourcePool) continue;
 
-            // #2: saltear un segundo déficit para un asset ya cubierto en esta tx
-            bool dup = false;
-            for (uint256 j = 0; j < coveredAssetsLen; j++) {
-                if (coveredAssets[j] == debtAsset) { dup = true; break; }
+            // already aggregating this asset in THIS tx? → fold this log into its event
+            uint256 existing = type(uint256).max;
+            for (uint256 j = 0; j < seenLen; j++) {
+                if (seenAssets[j] == debtAsset) { existing = seenEventIds[j]; break; }
             }
-            if (dup) continue;
+            if (existing != type(uint256).max) {
+                CoverageEvent storage evx = events[existing];
+                evx.amountCreated += amountCreated;
+                evx.isDeficitUser[deficitUser] = true;         // bar this borrower too
+                uint256 extra = _availableCoverage(m);
+                if (amountCreated < extra) extra = amountCreated;
+                if (extra > 0) {
+                    evx.coveredAmount += extra;
+                    m.committed += extra;
+                    m.reserve += extra;
+                    totalReserve += extra;
+                }
+                continue;
+            }
+
+            // NEW asset this tx: per-(chain,tx,asset) replay key. If skipped for zero coverage the
+            // key is NOT set, so it can be re-submitted later once coverage is funded.
+            bytes32 queryKey = keccak256(abi.encode(chainKey, txHash, debtAsset));
+            if (processedQueries[queryKey]) continue;          // this (tx,asset) already covered
 
             uint256 avail = _availableCoverage(m);
             uint256 coveredAmount = amountCreated < avail ? amountCreated : avail;
-            if (coveredAmount == 0) continue;                  // saltear si no hay coverage (sin DoS)
+            if (coveredAmount == 0) continue;                  // no coverage now → key NOT set → retryable later
 
-            coveredAssets[coveredAssetsLen++] = debtAsset;
+            processedQueries[queryKey] = true;
 
             uint256 eventId = events.length;
             CoverageEvent storage ev = events.push();
@@ -423,14 +442,19 @@ contract Backstop {
             ev.height = blockHeight;
             ev.txIndex = txIndex;
             ev.debtAsset = debtAsset;
-            ev.deficitUser = deficitUser;
+            ev.deficitUser = deficitUser;                      // primary (DeficitProven + view)
+            ev.isDeficitUser[deficitUser] = true;
             ev.amountCreated = amountCreated;
             ev.coveredAmount = coveredAmount;
             ev.expiryBlock = block.number + claimWindowBlocks;
 
             m.committed += coveredAmount;
             m.reserve += coveredAmount;
-            totalReserve += coveredAmount; // I5: contador, no loop O(events)
+            totalReserve += coveredAmount;
+
+            seenAssets[seenLen] = debtAsset;
+            seenEventIds[seenLen] = eventId;
+            seenLen++;
             any = true;
 
             emit DeficitProven(eventId, chainKey, blockHeight, txIndex, debtAsset, deficitUser, amountCreated, coveredAmount);
@@ -487,8 +511,8 @@ contract Backstop {
             if (deficitBlock != ev.height) continue;          // (3) block del déficit
             if (deficitTxIndex != ev.txIndex) continue;       // (4) + posición en el bloque
             if (eligibleBlock >= ev.height) continue;         // (5) snapshot: posición ANTES del déficit
-            if (sOwner == ev.deficitUser) continue;           // (6) self-dealing (owner)
-            if (payoutAddr == ev.deficitUser) continue;       // (6b/#1) self-dealing (recipiente)
+            if (ev.isDeficitUser[sOwner]) continue;           // (6) self-dealing (owner) — ANY aggregated borrower
+            if (ev.isDeficitUser[payoutAddr]) continue;       // (6b/#1) self-dealing (recipient) — ANY aggregated borrower
             if (payoutAddr == address(0) || principal == 0) continue; // bien formado
             bytes32 sKey = keccak256(abi.encode(chainKey, nullifier)); // (7) replay, domain-separated por chain (#7)
             if (processedSurrenders[sKey]) continue;
@@ -544,6 +568,11 @@ contract Backstop {
 
     function eventCount() external view returns (uint256) {
         return events.length;
+    }
+
+    /// @notice True if a surrender (by its raw nullifier on `chainKey`) was already claimed.
+    function isSurrenderProcessed(uint64 chainKey, bytes32 nullifier) external view returns (bool) {
+        return processedSurrenders[keccak256(abi.encode(chainKey, nullifier))];
     }
 
     function coverageEvent(uint256 eventId) external view returns (CoverageEventView memory) {

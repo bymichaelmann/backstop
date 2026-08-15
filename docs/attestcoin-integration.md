@@ -126,11 +126,12 @@ tests can build and verify proofs without a network; `MockVerifier` (injected at
 
 ## 5. Replay protection & keying
 
-- Deficit proofs: `processedQueries[keccak(chainKey, keccak(txBytes))]` — tx-intrinsic replay
-  key: the same transaction bytes can never be processed twice, regardless of how the prover
-  re-serves them.
-- Surrenders: `processedSurrenders[nullifier]` (contract-level) — a receipt is claimable
-  exactly once, ever; the vault's burn is the second, independent layer.
+- Deficit proofs: `processedQueries[keccak(chainKey, keccak(txBytes), debtAsset)]` — per-asset
+  replay key: each (tx, asset) pair can be processed at most once, so assets are independent
+  and one skipped for lack of coverage stays re-submittable later. (Same-asset deficits inside
+  one tx are aggregated into a single coverage event.)
+- Surrenders: `processedSurrenders[keccak(chainKey, nullifier)]` (contract-level) — a receipt
+  is claimable exactly once, ever; the vault's burn is the second, independent layer.
 
 ## 6. Why no oracle / price feed
 

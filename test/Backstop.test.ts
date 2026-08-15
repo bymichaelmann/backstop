@@ -249,7 +249,7 @@ describe("Backstop", () => {
       expect(ev.amountCreated).to.equal(amount);
     });
 
-    it("rejects a second submission of the same proof (intrinsic replay key — same txBytes)", async () => {
+    it("rejects a second submission of the same proof (per-asset replay key — same txBytes)", async () => {
       const uw = await underwriter.getAddress();
       await fundUnderwriter(usd, backstop, uw, 10_000n * ONE);
       await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 10_000n * ONE);
@@ -259,10 +259,11 @@ describe("Backstop", () => {
       });
       const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 2);
       await submitDeficit(proof);
-      await expect(submitDeficit(proof)).to.be.revertedWith("Backstop: already processed");
+      // the (tx, asset) key is already consumed → the loop creates nothing and the whole tx reverts
+      await expect(submitDeficit(proof)).to.be.revertedWith("Backstop: no processable deficit");
     });
 
-    it("rejects the same txBytes re-served at a DIFFERENT txIndex (replay key is tx-intrinsic)", async () => {
+    it("rejects the same txBytes re-served at a DIFFERENT txIndex (per-asset replay key is tx-intrinsic)", async () => {
       const uw = await underwriter.getAddress();
       await fundUnderwriter(usd, backstop, uw, 10_000n * ONE);
       await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 10_000n * ONE);
@@ -273,9 +274,9 @@ describe("Backstop", () => {
       const proof1 = await makeProof(txBytes, DEFICIT_HEIGHT, 2);
       await submitDeficit(proof1);
 
-      // same txBytes, different index/block → must still be rejected
+      // same txBytes, different index/block → the (tx, asset) key still matches → nothing new
       const proof2 = await makeProof(txBytes, DEFICIT_HEIGHT, 5);
-      await expect(submitDeficit(proof2)).to.be.revertedWith("Backstop: already processed");
+      await expect(submitDeficit(proof2)).to.be.revertedWith("Backstop: no processable deficit");
     });
 
     it("rejects a failed receipt (status 0)", async () => {

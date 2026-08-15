@@ -37,12 +37,14 @@ submitDeficitProof(chainKey, height, txBytes, merkleProof, continuityProof)
    │
    ├─ 1. verifyAndEmit() on the 0xFD2 precompile   (reverts on bad proof)
    ├─ 2. calculateTxIndex(merkleProof)             (tx position; stored on the event)
-   ├─ 3. replay key: keccak256(abi.encode(chainKey, keccak256(txBytes)))  (tx-intrinsic)
+   ├─ 3. per-asset replay key: keccak256(abi.encode(chainKey, keccak256(txBytes), debtAsset))
+   │        (tx+asset-intrinsic; an asset skipped for zero coverage does NOT consume its key)
    ├─ 4. decodeReceiptFields(txBytes)              (linked EvmV1Decoder)
    │        require receiptStatus == 1
    ├─ 5. getLogsByEventSignature(DeficitCreated)
    │        require emitter == registered source pool
    │        user = topics[1], debtAsset = topics[2], amount = data
+   │        same-asset logs in one tx are AGGREGATED into one event
    ├─ 6. coveredAmount = min(amountCreated, availableCoverage)
    │        availableCoverage = min(capacity − committed, balance − totalReserve)
    │        (M8: computed once per event)
@@ -111,10 +113,11 @@ claimSurrender(eventId, chainKey, blockHeight /* ⚠ the SURRENDER tx's block */
 2. **(2) policyId** — the surrender's policyId must equal the market's (epoch roll belt-and-suspenders).
 3. **(3)+(4) deficit identity** — `deficitBlock == ev.height && deficitTxIndex == ev.txIndex`:
    the surrender names exactly the one verified deficit. The deficit identity is
-   `(chainKey, height, txIndex)` PLUS the market's `policyId` PLUS the §F2 rule that at most
-   ONE `CoverageEvent` is created per debtAsset per transaction. Note: batched deficits for
-   the SAME asset inside ONE tx → only the first is covered; the rest must be submitted in
-   separate transactions.
+   `(chainKey, height, txIndex)` PLUS the market's `policyId` PLUS the §G2 aggregation rule:
+   batched deficits for the SAME asset inside ONE tx are AGGREGATED into a single coverage
+   event (the total is covered up to the available capacity and ALL the borrowers are barred
+   from claiming); deficits of DIFFERENT assets are keyed per-asset, so one without coverage
+   can be re-submitted later. There is no longer any "uncollectable forever" deficit.
 4. **(5) snapshot soundness** — `eligibleBlock < ev.height`: the position existed strictly before
    the deficit. A position opened at/after the deficit block cannot pass.
 5. **(6) self-dealing bar** — `owner != ev.deficitUser`.

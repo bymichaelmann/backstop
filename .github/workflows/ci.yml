@@ -65,7 +65,11 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - name: Install root deps (web imports ../src, which uses ethers + @gluwa/usc-sdk)
+        run: npm ci
       - name: Install
         working-directory: web
         run: npm ci

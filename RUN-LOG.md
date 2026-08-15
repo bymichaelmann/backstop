@@ -1,35 +1,39 @@
-# RUN-LOG — verified live run: Attested Surrender Receipts (Approach I) — same-asset aggregation + per-asset replay key
+# RUN-LOG — verified live run: Attested Surrender Receipts (Approach I) — two-phase deficit aggregation
 
 **Date:** 2026-08-15
 **Run:** fresh deploy (Vault + Backstop) → deposit → DeficitCreated → submitDeficitProof →
 surrender (coords from the PROOF) → claimSurrender → finalizeEvent → payout, on the contracts
-with the §G1–§G6 security fix (same-asset deficits aggregated per tx + per-asset replay key,
-closing the self-dealing bypass and the under-coverage residual).
+with the two-phase aggregation fix (same-asset deficits aggregated per tx FIRST, coverage sized
+ONCE per asset against the liquidity available at its turn, per-asset replay key) — closing the
+interleaved-asset under-coverage residual: an unrelated co-log can no longer consume shared
+liquidity between two folds of the same asset and strand part of its coverage forever.
 
 **Result:** the full Approach-I loop ran end-to-end on REAL chains with TWO genuine Attestcoin
-inclusion proofs. The Backstop paid the depositor **+1,399,990,497 bUSD = 1,399.99**, exactly
+inclusion proofs. The Backstop paid the depositor **+1,399,990,492 bUSD = 1,399.99**, exactly
 the covered amount (`payout == coveredAmount`, no overpayment). Oracle-free, no committee, no
 vote — the trigger and the claim are both cryptographically proven Ethereum transactions.
 
 This log records the exact addresses and transaction hashes so anyone can reproduce it. For the
 reproducible procedure see [`docs/testnet-deployment.md`](docs/testnet-deployment.md); for the
-claim model, its security invariants and the aggregation/replay-key changes see
+claim model, its security invariants and the two-phase aggregation/replay-key design see
 [`README.md`](README.md) and [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 > Historical note: the 2026-08-13 live run proved the OLD claim model (claim-by-`Supply`-event),
 > which was red-teamed and retired (C1 — a Supply event proves a flow, not a balance at the
 > deficit block). The 2026-08-14 run was the first Approach-I (Attested Surrender Receipts) run;
 > the 2026-08-15 hardening run added §F1–§F8 (DoS-resistant proof loops, self-dealing recipient
-> bar, domain-separated replay keys, epoch-roll guard). Their hashes are preserved in the commit
-> history of this file. The record below is the current, security-reviewed model with the §G
-> same-asset aggregation + per-asset replay-key fix.
+> bar, domain-separated replay keys, epoch-roll guard) and the §G same-asset aggregation +
+> per-asset replay key. Their hashes are preserved in the commit history of this file. The
+> record below is the current, security-reviewed model with the **two-phase aggregation** fix:
+> aggregation first (per asset), then coverage sizing once per asset — no under-coverage from
+> interleaved logs.
 
 ## Actors
 
 | Role | Address |
 |---|---|
 | deployer / depositor / liquidator / payout recipient (main wallet) | `0x4039F90e1B7E5C1CBCb00D33B33FbabeF9ce0Fac` |
-| borrower (fresh throwaway, created by the live loop) | `0xa99d49e2870D327fD9cd580374d5f48f199C1a22` |
+| borrower (fresh throwaway, created by the live loop) | `0xF1de1524Aca9a1e42F2c2834Cab60671C682Bbad` |
 
 ## What is real vs mock
 
@@ -55,7 +59,7 @@ claim model, its security invariants and the aggregation/replay-key changes see
 | Mock MCOL (18 dec, collateral) | `0x684D65cEad1b7EB5D64646D7a3133B4Ca4024274` |
 | collSource (settable aggregator) | `0x53012C09F7b5f820FDb8fCa036492a8aaaAA4Bd0` |
 | ProtocolDataProvider | `0xeA02654105EdE342bbBd8ED93E02CdB9022Edb08` |
-| **InsuredVault** (fresh, this run) | `0x2bB599c8c48c8E4d755f0A4D2410f3e811587DC8` |
+| **InsuredVault** (fresh, this run) | `0x05497823005eE938aC906B7496efc7F065201579` |
 | aToken (fetched via ProtocolDataProvider) | `0x438223a5723c2D4746F685d2cD113461875687C4` |
 
 Vault config: `pool=0x5AD2…A63C0`, `asset=0x98Fc…B9032`, `policyId=0x0c1735…2cdd6`,
@@ -68,9 +72,9 @@ Explorer: `https://sepolia.etherscan.io/tx/<hash>`
 
 | Step | Detail | Block | Tx hash |
 |---|---|---|---|
-| **vault.deposit** | main deposits 2,000 USDC through the fresh vault → **receipt #0** (principal 2,000,000,000, depositBlock 11492733) | 11492733 | **`0x230dd71b0a8c7cf625dcca9bdfef30ad2214b441d05ffce89ddef52c4f1cb1bf`** |
-| **deficit** | `liquidationCall` → **`DeficitCreated`** (the loop first reset collSource to $2000, the fresh borrower borrowed 1,400 USDC, then the price was crashed to $0.01 and liquidated) | **11492745** | **`0xf496c131ff9baa7f291b47a88ccd645aeba70cb0571129d9eca3885fac22731f`** |
-| **surrender** | vault.surrender(receipt #0) → **`PositionSurrendered`** (burns the receipt; coords passed from the PROOF — `ev.height`/`ev.txIndex` — never the native receipt, per §F4) | **11492788** | **`0x949fbd8e50e0cff4bc2f985af5a7a3dde42ba094da9141d3b1ed0453f640e485`** |
+| **vault.deposit** | main deposits 2,000 USDC through the fresh vault → **receipt #0** (principal 2,000,000,000, depositBlock 11493349) | 11493349 | **`0xa0c41479ce563d06fe71b82b86a97c08d116cf8bc996f7574e650b9c88e3c74e`** |
+| **deficit** | `liquidationCall` → **`DeficitCreated`** (the loop first reset collSource to $2000, the fresh borrower borrowed 1,400 USDC, then the price was crashed to $0.01 and liquidated) | **11493362** | **`0xd5a25f1351e04b764d391981b6abadcda12c9d7193483f9bd01101489cc67b26`** |
+| **surrender** | vault.surrender(receipt #0) → **`PositionSurrendered`** (burns the receipt; coords passed from the PROOF — `ev.height`/`ev.txIndex` — never the native receipt, per §F4) | **11493408** | **`0x3c5fa6dcc66211f17dec029e44a2a9fb0bbe042f44a100d690204673f4793112`** |
 
 The two Sepolia transactions that feed the Attestcoin proof path are the **deficit** and
 **surrender** txs (both proven to CC3 below). The intermediate scenario txs (price reset,
@@ -83,10 +87,10 @@ any proof and their hashes are not recorded here.
 
 | Field | Value |
 |---|---|
-| user | `0xa99d49e2870D327fD9cd580374d5f48f199C1a22` (borrower — barred from claiming by address) |
+| user | `0xF1de1524Aca9a1e42F2c2834Cab60671C682Bbad` (borrower — barred from claiming by address) |
 | debtAsset | `0x98Fcde5E98980Fdf3877E699a12925e7f14B9032` (USDC) |
-| amountCreated | **1399990497** (1399.990497 USDC, 6 dec) |
-| block / txIndex | 11492745 / 53 |
+| amountCreated | **1399990492** (1399.990492 USDC, 6 dec) |
+| block / txIndex | 11493362 / 100 |
 
 ### PositionSurrendered decode (from the surrender tx receipt)
 
@@ -94,12 +98,12 @@ any proof and their hashes are not recorded here.
 
 | Field | Value |
 |---|---|
-| nullifier | `0xb8e85be36750f6fd784a6fcfbdee4d6b2776e0e0e3d3622f613cc392e8eed703` |
+| nullifier | `0x7071351283e6877a58883e4ce27ffa0ca5568725c4e7dd0c4fdc1f62ce2a59d8` |
 | policyId | `0x0c17351ae434bec228764cc5f7dd0da11a3f1d67234cc09d280969d9b0a2cdd6` (== Backstop market) |
-| deficitBlock / deficitTxIndex | 11492745 / 53 (from the proof: `ev.height`/`ev.txIndex`; binds to the exact verified deficit) |
+| deficitBlock / deficitTxIndex | 11493362 / 100 (from the proof: `ev.height`/`ev.txIndex`; binds to the exact verified deficit) |
 | owner | `0x4039F90e1B7E5C1CBCb00D33B33FbabeF9ce0Fac` (receipt holder) |
 | principal | 2000000000 (2,000 USDC surrendered) |
-| eligibleBlock | 11492733 (= depositBlock + 0 delay) < deficitBlock ✓ snapshot sound |
+| eligibleBlock | 11493349 (= depositBlock + 0 delay) < deficitBlock ✓ snapshot sound |
 | payoutAddr | `0x4039F90e1B7E5C1CBCb00D33B33FbabeF9ce0Fac` (CC3 payout recipient) |
 
 ---
@@ -114,9 +118,9 @@ Backstop + vault deployed by `scripts/deploy-vault.ts` + `scripts/deploy.ts`; lo
 
 | Contract | Address | Notes |
 |---|---|---|
-| **Backstop** (fresh, this run) | `0xff8226125CAE632aFad5Cc6BCc3D52460814BaE6` | coverage + payout |
-| MockUSD (bUSD, 6 dec) | `0x0647103dc1523622027ff782Ef85Ca7eF33E0B95` | the pool token (fresh) |
-| EvmV1Decoder (pre-deployed) | `0x731c345d79Fb8BbDC541f9DF3b6317585F849F9f` | linked library |
+| **Backstop** (fresh, this run) | `0xc9407663E3aa5702453841bd7F19C19AC755E117` | coverage + payout |
+| MockUSD (bUSD, 6 dec) | `0xc027073CA774c2F7D503669A67BCC07C09154051` | the pool token (fresh) |
+| EvmV1Decoder (pre-deployed) | `0x731c345d79Fb8BbDC541f9DF3b6317585F849F9f` | linked library (reused) |
 | Attestcoin verifier precompile | `0x0000000000000000000000000000000000000FD2` | BlockProver |
 | ChainInfo precompile | `0x0000000000000000000000000000000000000FD3` | attested-height info |
 
@@ -127,9 +131,9 @@ link 404s, use the CC3-testnet explorer from the Creditcoin docs — the hashes 
 
 | Step | Detail | Tx hash |
 |---|---|---|
-| **submitDeficitProof** | proof of the Sepolia **deficit** tx → event #0 (covered 1,399,990,497) | **`0x08ae473b1fc7b5863ad86abe1650ad373e9f59914dcee9db75432c024c000ec5`** |
-| **claimSurrender** | proof of the Sepolia **surrender** tx → W = 2,000,000,000 | **`0xb0f1b1e49e949ae7631146087119bae75e6f18bc3489dd54038070e2dc6916e2`** |
-| **finalizeEvent** | pro-rata payout to payoutAddr | **`0x245f74aee75007dfaba56ccedfc86bb21af4f11f3abc83720998b6f8ec18404c`** |
+| **submitDeficitProof** | proof of the Sepolia **deficit** tx → event #0 (covered 1,399,990,492) | **`0x354de75225b197a34c41cb5597383c80a1c7c9abd02f32b4fcd042d4dda9dd5f`** |
+| **claimSurrender** | proof of the Sepolia **surrender** tx → W = 2,000,000,000 | **`0x0ab96d219f3bcf899962b71e69e0ef6c1b14c9cdcc85a2f2e6e5ec9646b9b786`** |
+| **finalizeEvent** | pro-rata payout to payoutAddr | **`0x490f2836f598a432c925bf94187f652867dc6036be82085832223c2c09687d01`** |
 
 The underwrite (`setClaimWindowBlocks(90)` + 5,000 bUSD capacity) is also part of the run but
 its hash is not part of any proof and is not recorded here.
@@ -138,18 +142,18 @@ its hash is not part of any proof and is not recorded here.
 
 | Field | Value |
 |---|---|
-| chainKey / height / txIndex | 1 / 11492745 / 53 |
+| chainKey / height / txIndex | 1 / 11493362 / 100 |
 | debtAsset | USDC `0x98Fcde5E98980Fdf3877E699a12925e7f14B9032` |
-| deficitUser | `0xa99d49e2870D327fD9cd580374d5f48f199C1a22` (borrower) |
-| amountCreated / coveredAmount / claimedAmount | 1399990497 / 1399990497 / 1399990497 |
+| deficitUser | `0xF1de1524Aca9a1e42F2c2834Cab60671C682Bbad` (borrower) |
+| amountCreated / coveredAmount / claimedAmount | 1399990492 / 1399990492 / 1399990492 |
 | totalSurrendered | 2000000000 (2,000 bUSD — the surrendered principal, W) |
 | finalized | true |
-| market (after) | capacity 5,000,000,000 · committed 0 · losses 1,399,990,497 · reserve 0 |
+| market (after) | capacity 5,000,000,000 · committed 0 · losses 1,399,990,492 · reserve 0 |
 | totalReserve | 0 |
 
 ### Payout
 
-Depositor bUSD balance: `5000000000` → **`6399990497`** — a payout of **+139****0497** (6 dec),
+Depositor bUSD balance: `5000000000` → **`6399990492`** — a payout of **+1399990492** (6 dec),
 exactly `coveredAmount`. No over-payment.
 
 Note on pro-rata math: the single claimant surrendered W = 2,000 USDC against covered C =

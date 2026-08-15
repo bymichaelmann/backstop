@@ -41,15 +41,15 @@ submitDeficitProof(chainKey, height, txBytes, merkleProof, continuityProof)
    │        (tx+asset-intrinsic; an asset skipped for zero coverage does NOT consume its key)
    ├─ 4. decodeReceiptFields(txBytes)              (linked EvmV1Decoder)
    │        require receiptStatus == 1
-   ├─ 5. getLogsByEventSignature(DeficitCreated)
-   │        require emitter == registered source pool
-   │        user = topics[1], debtAsset = topics[2], amount = data
-   │        same-asset logs in one tx are AGGREGATED into one event
-   ├─ 6. coveredAmount = min(amountCreated, availableCoverage)
+   ├─ 5. PASS 1 — aggregate: every valid DeficitCreated log is folded into per-asset sums
+   │        (user = topics[1], debtAsset = topics[2], amount = data; same parse filters for
+   │        ALL passes — foreign emitters / malformed / zero-amount / unregistered skipped)
+   ├─ 6. PASS 2 — size ONCE per asset, first-appearance order:
+   │        coveredAmount = min(Σamounts for this asset, availableCoverage)
    │        availableCoverage = min(capacity − committed, balance − totalReserve)
-   │        (M8: computed once per event)
+   │        an asset with zero remaining coverage is SKIPPED (its key NOT set → re-submittable)
    └─ 7. push CoverageEvent; committed += covered; reserve += covered; totalReserve += covered
-            emit DeficitProven(...)
+            emit DeficitProven(..., Σamounts, coveredAmount)   (+ PASS 3 bars EVERY aggregated borrower)
 ```
 
 The coverage is **committed atomically with the proof**. Underwriters' capacity is now exposed
@@ -115,9 +115,13 @@ claimSurrender(eventId, chainKey, blockHeight /* ⚠ the SURRENDER tx's block */
    the surrender names exactly the one verified deficit. The deficit identity is
    `(chainKey, height, txIndex)` PLUS the market's `policyId` PLUS the §G2 aggregation rule:
    batched deficits for the SAME asset inside ONE tx are AGGREGATED into a single coverage
-   event (the total is covered up to the available capacity and ALL the borrowers are barred
-   from claiming); deficits of DIFFERENT assets are keyed per-asset, so one without coverage
-   can be re-submitted later. There is no longer any "uncollectable forever" deficit.
+   event. Coverage is sized **once per asset, in first-appearance order, against the available
+   liquidity** — the full same-asset sum is covered up to what the pool has at that asset's
+   turn (never partially under-covered by an interleaved co-log consuming the shared liquidity
+   between two folds of the same asset). A deficit of a DIFFERENT asset that finds no remaining
+   liquidity is skipped without consuming its per-asset key and can be re-submitted later once
+   the pool is funded — no deficit is ever lost. ALL the aggregated borrowers are barred from
+   claiming.
 4. **(5) snapshot soundness** — `eligibleBlock < ev.height`: the position existed strictly before
    the deficit. A position opened at/after the deficit block cannot pass.
 5. **(6) self-dealing bar** — `owner != ev.deficitUser`.

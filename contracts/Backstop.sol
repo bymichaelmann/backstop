@@ -171,8 +171,9 @@ contract Backstop {
     /// @notice Replay protection for proven deficit queries — PER-ASSET key:
     ///         keccak256(abi.encode(chainKey, keccak256(encodedTransaction), debtAsset)) — intrinsic
     ///         to the (tx, asset), so distinct assets are independent and an asset skipped for lack
-    ///         of coverage stays re-submittable later (a genuine deficit is never dropped by an
-    ///         unrelated co-log).
+    ///         of coverage stays re-submittable later (two-phase aggregation sizes coverage once per
+    ///         asset, so a same-asset deficit is never left partially covered by an interleaved
+    ///         co-log).
     mapping(bytes32 => bool) public processedQueries;
 
     /// @notice Replay protection for surrendered receipts: nullifier => claimed (contract-level,
@@ -383,57 +384,45 @@ contract Backstop {
 
         bytes32 txHash = keccak256(encodedTransaction); // intrinsic to the tx bytes
 
-        // Aggregate all same-asset deficits in THIS tx into ONE event (full amount, all borrowers
-        // barred), and use a PER-ASSET replay key so an asset skipped for lack of coverage stays
-        // re-submittable later and a genuine deficit is never dropped by an unrelated co-log.
-        address[] memory seenAssets = new address[](logs.length);
-        uint256[] memory seenEventIds = new uint256[](logs.length);
-        uint256 seenLen = 0;
-        bool any = false;
+        // Two-phase so coverage is order-independent: (1) aggregate all same-asset deficits in this
+        // tx by asset (first-appearance order); (2) size each asset's coverage ONCE against the
+        // availability at its turn; (3) bar every aggregated borrower. A single incremental pass
+        // under-covered when an unrelated asset consumed shared liquidity between two folds of the
+        // same asset. Per-asset replay key so an asset skipped for lack of coverage stays re-submittable.
 
+        // ---- PASS 1: aggregate amounts per asset (first-appearance order) ----
+        address[] memory assets = new address[](logs.length);
+        uint256[] memory sums = new uint256[](logs.length);
+        address[] memory firstUser = new address[](logs.length);
+        uint256 nAssets = 0;
         for (uint256 i = 0; i < logs.length; i++) {
-            EvmV1Decoder.LogEntry memory log = logs[i];
-            if (log.address_ != sourcePool) continue;          // skip foreign emitters (no DoS)
-            if (log.topics.length < 3) continue;               // skip malformed
-            address deficitUser = address(uint160(uint256(log.topics[1])));
-            address debtAsset = address(uint160(uint256(log.topics[2])));
-            uint256 amountCreated = abi.decode(log.data, (uint256));
-            if (amountCreated == 0) continue;                  // skip zero deficit
-
-            Market storage m = markets[debtAsset];
-            if (!m.registered) continue;                       // skip unregistered market (no DoS)
-            if (m.chainKey != chainKey) continue;
-            if (m.sourcePool != sourcePool) continue;
-
-            // already aggregating this asset in THIS tx? → fold this log into its event
-            uint256 existing = type(uint256).max;
-            for (uint256 j = 0; j < seenLen; j++) {
-                if (seenAssets[j] == debtAsset) { existing = seenEventIds[j]; break; }
+            (bool ok, address user, address asset, uint256 amount) = _parseDeficitLog(logs[i], sourcePool, chainKey);
+            if (!ok) continue;
+            uint256 idx = type(uint256).max;
+            for (uint256 k = 0; k < nAssets; k++) {
+                if (assets[k] == asset) { idx = k; break; }
             }
-            if (existing != type(uint256).max) {
-                CoverageEvent storage evx = events[existing];
-                evx.amountCreated += amountCreated;
-                evx.isDeficitUser[deficitUser] = true;         // bar this borrower too
-                uint256 extra = _availableCoverage(m);
-                if (amountCreated < extra) extra = amountCreated;
-                if (extra > 0) {
-                    evx.coveredAmount += extra;
-                    m.committed += extra;
-                    m.reserve += extra;
-                    totalReserve += extra;
-                }
-                continue;
+            if (idx == type(uint256).max) {
+                assets[nAssets] = asset;
+                sums[nAssets] = amount;
+                firstUser[nAssets] = user;
+                nAssets++;
+            } else {
+                sums[idx] += amount;
             }
+        }
 
-            // NEW asset this tx: per-(chain,tx,asset) replay key. If skipped for zero coverage the
-            // key is NOT set, so it can be re-submitted later once coverage is funded.
-            bytes32 queryKey = keccak256(abi.encode(chainKey, txHash, debtAsset));
-            if (processedQueries[queryKey]) continue;          // this (tx,asset) already covered
-
+        // ---- PASS 2: one event per asset; coverage sized ONCE against current availability ----
+        uint256[] memory eventIds = new uint256[](nAssets);
+        bool[] memory created = new bool[](nAssets);
+        bool any = false;
+        for (uint256 k = 0; k < nAssets; k++) {
+            Market storage m = markets[assets[k]];
+            bytes32 queryKey = keccak256(abi.encode(chainKey, txHash, assets[k]));
+            if (processedQueries[queryKey]) continue;      // this (tx,asset) already covered
             uint256 avail = _availableCoverage(m);
-            uint256 coveredAmount = amountCreated < avail ? amountCreated : avail;
-            if (coveredAmount == 0) continue;                  // no coverage now → key NOT set → retryable later
-
+            uint256 coveredAmount = sums[k] < avail ? sums[k] : avail;
+            if (coveredAmount == 0) continue;              // no coverage now → key NOT set → retryable later
             processedQueries[queryKey] = true;
 
             uint256 eventId = events.length;
@@ -441,10 +430,10 @@ contract Backstop {
             ev.chainKey = chainKey;
             ev.height = blockHeight;
             ev.txIndex = txIndex;
-            ev.debtAsset = debtAsset;
-            ev.deficitUser = deficitUser;                      // primary (DeficitProven + view)
-            ev.isDeficitUser[deficitUser] = true;
-            ev.amountCreated = amountCreated;
+            ev.debtAsset = assets[k];
+            ev.deficitUser = firstUser[k];                 // primary (DeficitProven + view)
+            ev.isDeficitUser[firstUser[k]] = true;
+            ev.amountCreated = sums[k];
             ev.coveredAmount = coveredAmount;
             ev.expiryBlock = block.number + claimWindowBlocks;
 
@@ -452,14 +441,25 @@ contract Backstop {
             m.reserve += coveredAmount;
             totalReserve += coveredAmount;
 
-            seenAssets[seenLen] = debtAsset;
-            seenEventIds[seenLen] = eventId;
-            seenLen++;
+            eventIds[k] = eventId;
+            created[k] = true;
             any = true;
 
-            emit DeficitProven(eventId, chainKey, blockHeight, txIndex, debtAsset, deficitUser, amountCreated, coveredAmount);
+            emit DeficitProven(eventId, chainKey, blockHeight, txIndex, assets[k], firstUser[k], sums[k], coveredAmount);
         }
         require(any, "Backstop: no processable deficit");
+
+        // ---- PASS 3: bar EVERY aggregated borrower of each created event (self-dealing) ----
+        for (uint256 i = 0; i < logs.length; i++) {
+            (bool ok, address user, address asset, ) = _parseDeficitLog(logs[i], sourcePool, chainKey);
+            if (!ok) continue;
+            for (uint256 k = 0; k < nAssets; k++) {
+                if (assets[k] == asset) {
+                    if (created[k]) events[eventIds[k]].isDeficitUser[user] = true;
+                    break;
+                }
+            }
+        }
     }
 
     // ==================================================================== surrender claims
@@ -697,6 +697,26 @@ contract Backstop {
         Market storage m = markets[debtAsset];
         require(m.registered, "Backstop: market not registered");
         return m;
+    }
+
+    /// @notice Parse + validate ONE DeficitCreated log against the source pool and market registry.
+    ///         ok=false for foreign emitters, malformed logs, zero amount, or unregistered /
+    ///         wrong-chain / wrong-pool markets. Used by submitDeficitProof's aggregation passes.
+    function _parseDeficitLog(EvmV1Decoder.LogEntry memory log, address sourcePool, uint64 chainKey)
+        internal
+        view
+        returns (bool ok, address deficitUser, address debtAsset, uint256 amountCreated)
+    {
+        if (log.address_ != sourcePool) return (false, address(0), address(0), 0);
+        if (log.topics.length < 3) return (false, address(0), address(0), 0);
+        deficitUser = address(uint160(uint256(log.topics[1])));
+        debtAsset = address(uint160(uint256(log.topics[2])));
+        amountCreated = abi.decode(log.data, (uint256));
+        if (amountCreated == 0) return (false, address(0), address(0), 0);
+        Market storage m = markets[debtAsset];
+        if (!m.registered || m.chainKey != chainKey || m.sourcePool != sourcePool)
+            return (false, address(0), address(0), 0);
+        return (true, deficitUser, debtAsset, amountCreated);
     }
 
     /// @notice Coverage the pool can still commit to: capacity minus open commitments, bounded by

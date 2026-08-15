@@ -820,6 +820,145 @@ describe("claimSurrender (Attested Surrender Receipts)", () => {
       expect(m.committed).to.equal(1_000n); // unchanged by the third log
       expect(m.reserve).to.equal(1_000n); // unchanged by the third log
     });
+
+    it("#G2e: DeficitProven emits the AGGREGATED amountCreated (Σ) and the final coveredAmount — not the first log's amounts", async () => {
+      await fundedMarket();
+      const txBytes = encodeEvmTransaction({
+        logs: [
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, await signers[7].getAddress(), SEPOLIA_USDC, 800n),
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 500n),
+        ],
+      });
+      const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 3);
+      const rc = await (
+        await backstop
+          .connect(signers[0])
+          .submitDeficitProof(
+            CHAIN_KEY,
+            proof.txHeight,
+            proof.txBytes,
+            proof.merkleProof.root,
+            proof.merkleProof.siblings,
+            proof.continuityProof.lowerEndpointDigest,
+            proof.continuityProof.roots,
+          )
+      ).wait();
+      const dp = rc!.logs.find((l: any) => l.fragment?.name === "DeficitProven") as any;
+      expect(dp!.args[6]).to.equal(1_300n); // amountCreated == Σ (800 + 500), NOT the first log's 800
+      expect(dp!.args[7]).to.equal(1_300n); // coveredAmount == the final min(Σ, avail) — not the first fold's
+      expect(dp!.args[4]).to.equal(SEPOLIA_USDC);
+    });
+
+    it("#G2f: interleaved logs (X,40),(Y,60),(X,100) with global free liquidity 100 — X is covered min(Σ,avail)=100, NEVER 40; Y is skipped and its per-asset key is NOT consumed (re-submittable)", async () => {
+      // State: both markets have capacity >= 100 but the pool's FREE liquidity is exactly 100.
+      // Build it by settling a large deficit on X: underwrite X 300 + Y 100 (balance 400),
+      // create a 300 deficit on X (reserve 300), then surrender + finalize → payout drains
+      // the pool to 100 (capacity X = 300, Y = 100 stay registered; committed/reserve = 0).
+      const uw = await underwriter.getAddress();
+      await fundUnderwriter(usd, backstop, uw, 300n);
+      await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 300n);
+      const assetY = getAddress("0x9999999999999999999999999999999999999999");
+      await registerSecondMarket(assetY);
+      const uwY = await signers[6].getAddress();
+      await fundUnderwriter(usd, backstop, uwY, 100n);
+      await backstop.connect(signers[6]).underwrite(assetY, 100n);
+
+      const a = await depositorA.getAddress();
+      const drainEvent = await submitDeficit(
+        await makeProof(
+          encodeEvmTransaction({
+            logs: [deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 300n)],
+          }),
+          DEFICIT_HEIGHT,
+          3,
+        ),
+      );
+      await claimSurrenderFor(depositorA, drainEvent, await surrenderProof({ eventId: drainEvent, owner: a, principal: 300n, payoutAddr: a }));
+      const evDrain = await backstop.coverageEvent(drainEvent);
+      await mineBlocks(Number(evDrain.expiryBlock) + 1 - (await ethers.provider.getBlockNumber()));
+      await backstop.finalizeEvent(drainEvent); // payout 300 → pool balance 100, free liquidity 100
+
+      const mX = await backstop.getMarket(SEPOLIA_USDC);
+      const mY = await backstop.getMarket(assetY);
+      expect(mX.capacity).to.equal(300n); // capacity X >= 100, registered
+      expect(mY.capacity).to.equal(100n); // capacity Y >= 100, registered
+      expect(mX.committed).to.equal(0n); // fully settled
+      expect(mY.committed).to.equal(0n);
+
+      // the interleaved tx: X(40) → Y(60) → X(100), free liquidity = 100
+      const userA = await depositorA.getAddress();
+      const userB = await borrower.getAddress();
+      const userC = await signers[7].getAddress();
+      const txBytes = encodeEvmTransaction({
+        logs: [
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, userA, SEPOLIA_USDC, 40n), // X, first appearance
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, userC, assetY, 60n), // Y, interleaved
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, userB, SEPOLIA_USDC, 100n), // X, second fold
+        ],
+      });
+      const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 4);
+      const before = await backstop.eventCount();
+      const rc = await (
+        await backstop
+          .connect(signers[0])
+          .submitDeficitProof(
+            CHAIN_KEY,
+            proof.txHeight,
+            proof.txBytes,
+            proof.merkleProof.root,
+            proof.merkleProof.siblings,
+            proof.continuityProof.lowerEndpointDigest,
+            proof.continuityProof.roots,
+          )
+      ).wait();
+      const dp = rc!.logs.find((l: any) => l.fragment?.name === "DeficitProven") as any;
+      expect(dp!.args[6]).to.equal(140n); // Σ(X) = 40 + 100
+      expect(dp!.args[7]).to.equal(100n); // min(140, 100) — the ONE sizing pass, NOT the first fold's 40
+
+      expect(await backstop.eventCount()).to.equal(BigInt(before) + 1n); // ONLY X got an event
+      const evX = await backstop.coverageEvent(before);
+      expect(evX.debtAsset).to.equal(SEPOLIA_USDC);
+      expect(evX.amountCreated).to.equal(140n);
+      expect(evX.coveredAmount).to.equal(100n); // == min(140, 100), NOT 40 — interleaving cannot under-cover
+      expect(evX.deficitUser).to.equal(userA); // first-appearance primary
+
+      // per-asset replay keys: X consumed, Y NOT consumed → Y is re-submittable
+      const txHash = keccak256(txBytes);
+      const coder = AbiCoder.defaultAbiCoder();
+      const keyX = keccak256(coder.encode(["uint64", "bytes32", "address"], [BigInt(CHAIN_KEY), txHash, SEPOLIA_USDC]));
+      const keyY = keccak256(coder.encode(["uint64", "bytes32", "address"], [BigInt(CHAIN_KEY), txHash, assetY]));
+      expect(await backstop.processedQueries(keyX)).to.equal(true);
+      expect(await backstop.processedQueries(keyY)).to.equal(false); // Y skipped → key NOT set → re-submittable
+
+      // self-dealing: BOTH X borrowers (A first log, B second log) are barred
+      await expect(claimSurrenderFor(depositorA, Number(before), await surrenderProof({ eventId: Number(before), owner: userB, payoutAddr: a, txIndex: 2 }))).to.be.revertedWith(
+        "Backstop: no matching surrender",
+      );
+
+      // fund Y → re-submit the SAME tx → Y's event is created, X is NOT duplicated
+      await fundUnderwriter(usd, backstop, uwY, 100n);
+      await backstop.connect(signers[6]).underwrite(assetY, 100n);
+      await backstop
+        .connect(signers[0])
+        .submitDeficitProof(
+          CHAIN_KEY,
+          proof.txHeight,
+          proof.txBytes,
+          proof.merkleProof.root,
+          proof.merkleProof.siblings,
+          proof.continuityProof.lowerEndpointDigest,
+          proof.continuityProof.roots,
+        );
+      expect(await backstop.eventCount()).to.equal(BigInt(before) + 2n); // exactly ONE more (Y)
+      const evY = await backstop.coverageEvent(before + 1n);
+      expect(evY.debtAsset).to.equal(assetY);
+      expect(evY.amountCreated).to.equal(60n);
+      expect(evY.coveredAmount).to.equal(60n); // full Y deficit once funded
+      expect(await backstop.processedQueries(keyY)).to.equal(true); // now consumed
+      const evXafter = await backstop.coverageEvent(before);
+      expect(evXafter.amountCreated).to.equal(140n);
+      expect(evXafter.coveredAmount).to.equal(100n); // X untouched by the re-submit
+    });
   });
 
   describe("hardening: §F3 epoch-roll guard (#4)", () => {

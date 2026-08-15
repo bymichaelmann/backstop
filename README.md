@@ -40,8 +40,13 @@ protocol on Creditcoin.
   proof of that surrender. Because eligibility is a capability that immutable source-chain code
   consumes atomically, a **withdrawn, flash-supplied, or recycled position has no live receipt
   to surrender**.
-- **Self-dealing is closed structurally.** The borrower who caused the deficit can never be
-  paid, even if they held a vault position.
+- **Self-dealing is barred at the address level.** The contract rejects any surrender whose
+  owner **or** `payoutAddr` is the borrower who caused the deficit (checks 6 and 6b) — the
+  borrower can never name their own address as the payout recipient, even if they held a vault
+  position. Identity-level collusion (the borrower collecting through a *different* address
+  they control) is **not** closable in an address-only cross-chain model and is a declared
+  known limit (disclosure 7 below) — it is not profitable, because the accomplice forfeits
+  real capital (their surrendered position) to collect.
 - **Claims are pro-rata and deterministic.** Surrendered receipts are registered during a
   window; once it closes, anyone can trigger the distribution: each surrenderer gets
   `min(principal, covered × principal / total surrendered)`, computed on-chain from a frozen
@@ -80,6 +85,14 @@ and solvency.
    the deficit remains outstanding at payout, and paying a CC3 address does not itself
    recapitalize Aave — settlement-token basis risk applies.
 5. **Coverage limited to vault opt-in depositors**, not all Aave suppliers.
+6. **Multi-underwriter accounting (#5):** v1 socializes a realized loss by simple pro-rata
+   (the free-principal formula); with several underwriters, socialization depends on
+   withdrawal order and *new* capital can end up backing *historical* losses. The demo is
+   single-underwriter (never triggered). Production multi-underwriter needs NAV/share-style
+   accounting with loss crystallization.
+7. **Finalize without a bound (#6):** the payout loop in `finalizeEvent` iterates every
+   registered surrender in one tx; with very many surrenders an event could become
+   unfinalizable by gas. Production needs cursor/batch finalization freezing W.
 
 ## Repository layout
 

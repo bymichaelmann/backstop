@@ -6,10 +6,10 @@ import { JsonRpcProvider, Contract, getAddress } from "ethers";
 import {
   DEFICIT_CREATED_SIG,
   LIQUIDATION_CALL_SIG,
-  SUPPLY_SIG,
+  SUPPLY_SIG, // MONITORING-ONLY — NOT an eligibility path. Claims are by surrender (Approach I).
   decodeLiquidationCall,
   decodeDeficitCreated,
-  decodeSupply,
+  decodeSupply, // MONITORING-ONLY — NOT an eligibility path. Claims are by surrender (Approach I).
   decodeEvmTransaction,
   getLogsByEventSignature,
   computeRootFromProof,

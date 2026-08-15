@@ -32,18 +32,6 @@ export interface DeficitCreatedEvent {
   amountCreated: bigint;
 }
 
-/** A decoded Aave `Supply` event. */
-export interface SupplyEvent {
-  txHash: string;
-  blockNumber: number;
-  log: LogFixture;
-  reserve: string;
-  user: string;
-  onBehalfOf: string;
-  referralCode: number;
-  amount: bigint;
-}
-
 /** A decoded Aave `LiquidationCall` event. */
 export interface LiquidationCallEvent {
   txHash: string;

@@ -110,8 +110,11 @@ claimSurrender(eventId, chainKey, blockHeight /* ⚠ the SURRENDER tx's block */
 1. **(1) emitter** — `PositionSurrendered` must come from the registered `market.vault`.
 2. **(2) policyId** — the surrender's policyId must equal the market's (epoch roll belt-and-suspenders).
 3. **(3)+(4) deficit identity** — `deficitBlock == ev.height && deficitTxIndex == ev.txIndex`:
-   the surrender names exactly the one verified deficit. `(chainKey, height, txIndex)` is
-   globally unique for a tx.
+   the surrender names exactly the one verified deficit. The deficit identity is
+   `(chainKey, height, txIndex)` PLUS the market's `policyId` PLUS the §F2 rule that at most
+   ONE `CoverageEvent` is created per debtAsset per transaction. Note: batched deficits for
+   the SAME asset inside ONE tx → only the first is covered; the rest must be submitted in
+   separate transactions.
 4. **(5) snapshot soundness** — `eligibleBlock < ev.height`: the position existed strictly before
    the deficit. A position opened at/after the deficit block cannot pass.
 5. **(6) self-dealing bar** — `owner != ev.deficitUser`.
@@ -156,7 +159,7 @@ Pool invariants:
 |---|---|
 | Who can submit a deficit proof? | Anyone. Verifying is expensive in gas, so a relayer does it. |
 | Who can claim? | The receipt owner, by surrendering their receipt (irreversible) and proving the surrender. |
-| What if the borrower was also a depositor? | Still barred — `deficitUser` can never be paid. |
+| What if the borrower was also a depositor? | Barred by address — the `deficitUser` can never be the receipt owner or the `payoutAddr` (checks 6 + 6b). Identity-level collusion via a borrower-controlled second address is a declared residual (§7). |
 | What stops fake proofs? | The Attestcoin precompile (reverts on invalid Merkle/continuity). |
 | What stops double-spending the pool? | Tx-intrinsic replay keys + nullifier replay + `committed` accounting + reserve checks. |
 | What stops post-deficit deposits claiming? | `eligibleBlock < ev.height` — stamped by the vault from its own block number. |
@@ -179,7 +182,7 @@ Pool invariants:
    regardless of who relays the proof.
 7. **Post-deficit deposits excluded** — `eligibleBlock = depositBlock + delay` < `ev.height`
    required.
-8. **Self-dealing bar** — `owner != ev.deficitUser`.
+8. **Self-dealing bar (address-level)** — `owner != ev.deficitUser` AND `payoutAddr != ev.deficitUser` (checks 6 + 6b). Identity-level collusion via a borrower-controlled second address is a declared residual (§7).
 9. **Solvency** — `sweep` cannot drain principal/reserve (`totalPrincipal + totalReserve`
    bound); no premiums can mint unbacked value; `finalizeEvent` is reentrancy-safe (CEI).
 10. **Burn-then-miss-window (documented residual)** — surrender burns irreversibly; if the
@@ -193,6 +196,18 @@ Pool invariants:
   coverage returns to the pool. The window is owner-configurable.
 - `finalizeEvent` iterates registered surrenders; gas grows linearly with surrender count. A
   production deployment should bound this (batch finalization) — the demo is fine.
+- **Multi-underwriter accounting (#5):** v1 uses simple pro-rata socialization (the
+  free-principal formula); with a realized loss, the socialization depends on withdrawal order
+  and *new* capital can end up backing *historical* losses. The demo is single-underwriter
+  (never triggered). Production multi-underwriter needs NAV/share accounting with loss
+  crystallization.
+- **Finalize without a bound (#6):** the `finalizeEvent` payout loop is NOT bounded — with
+  very many surrenders an event could become unfinalizable by gas. Production: finalize by
+  cursor/batch, freezing W (the demo's surrender counts are tiny).
+- **Self-dealing residual (address-level only):** the bar rejects `deficitUser` as owner or
+  `payoutAddr`; a borrower controlling a second address could collect through it. Not closable
+  in an address-only cross-chain model; not profitable (the accomplice's real capital is
+  forfeited).
 - The pool token is a mock (MockUSD) for testnets; mainnet would use an audited stablecoin.
 - The owner can pause the contract and sweep non-pool tokens; the pool token itself can only be
   swept up to the balance above `totalPrincipal + totalReserve`.

@@ -98,7 +98,10 @@ async function main() {
 
   // ------------------------------------------------------------------ 5. surrender (Sepolia) → 6. claim (CC3)
   console.log("\n[5] vault.surrender (burns the receipt, emits PositionSurrendered)");
-  const surrenderTx = await vaultClient.surrender(receiptId, deficitBlock, deficitTxIndex, me);
+  // §F4 (MINOR-1): use the coords the contract compares against (ev.height == dProof.headerNumber
+  // and ev.txIndex from calculateTxIndex), never the native Sepolia receipt — a mismatch would
+  // burn the receipt against values the contract rejects (irreversible).
+  const surrenderTx = await vaultClient.surrender(receiptId, Number(ev.height), Number(ev.txIndex), me);
   const sRc = await client.sepolia.getTransactionReceipt(surrenderTx);
   console.log(`    surrender ${surrenderTx} (block ${sRc?.blockNumber})`);
 

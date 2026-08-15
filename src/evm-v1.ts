@@ -22,6 +22,9 @@ export const coder = AbiCoder.defaultAbiCoder();
 // ---------------------------------------------------------------------------
 
 export const DEFICIT_CREATED_SIG = keccak256(toUtf8Bytes("DeficitCreated(address,address,uint256)"));
+// MONITORING-ONLY — NOT an eligibility path. Claims are by surrender (Approach I). The Supply
+// helpers below exist only so the frontend can render market activity; nothing on-chain claims
+// by Supply (the claim-by-Supply model was red-teamed and retired — C1).
 export const SUPPLY_SIG = keccak256(toUtf8Bytes("Supply(address,address,address,uint256,uint16)"));
 export const POSITION_SURRENDERED_SIG = keccak256(
   toUtf8Bytes("PositionSurrendered(bytes32,bytes32,uint64,uint64,address,uint256,uint64,address)"),
@@ -228,6 +231,7 @@ export function decodeDeficitCreated(log: LogFixture): DeficitCreatedData {
  * uint256 amount, uint16 indexed referralCode)`.
  * NOTE the real interface (verified against aave-dao/aave-v3-origin): the supplier is NOT
  * indexed; topics are reserve / onBehalfOf / referralCode and data is (user, amount).
+ * MONITORING-ONLY — NOT an eligibility path. Claims are by surrender (Approach I).
  */
 export function supplyLog(
   emitter: string,
@@ -252,6 +256,10 @@ export interface SupplyData {
   amount: bigint;
 }
 
+/**
+ * MONITORING-ONLY — NOT an eligibility path. Claims are by surrender (Approach I); this decode
+ * exists for the frontend's market-activity pane.
+ */
 export function decodeSupply(log: LogFixture): SupplyData {
   if (log.topics.length < 4) throw new Error("malformed Supply log");
   const [user, amount] = coder.decode(["address", "uint256"], log.data);

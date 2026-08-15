@@ -291,7 +291,7 @@ describe("Backstop", () => {
       await expect(submitDeficit(proof)).to.be.revertedWith("Backstop: receipt failed");
     });
 
-    it("rejects an event from the wrong emitter", async () => {
+    it("skips an event from the wrong emitter and reverts with no processable deficit (no DoS)", async () => {
       const uw = await underwriter.getAddress();
       await fundUnderwriter(usd, backstop, uw, 10_000n * ONE);
       await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 10_000n * ONE);
@@ -301,7 +301,7 @@ describe("Backstop", () => {
         logs: [deficitCreatedLog(wrongPool, await borrower.getAddress(), SEPOLIA_USDC, 100n)],
       });
       const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 0);
-      await expect(submitDeficit(proof)).to.be.revertedWith("Backstop: wrong emitter");
+      await expect(submitDeficit(proof)).to.be.revertedWith("Backstop: no processable deficit");
     });
 
     it("rejects a receipt with no DeficitCreated event", async () => {
@@ -317,7 +317,7 @@ describe("Backstop", () => {
       await expect(submitDeficit(proof)).to.be.revertedWith("Backstop: no DeficitCreated event");
     });
 
-    it("rejects zero-amount deficits", async () => {
+    it("skips zero-amount deficits and reverts with no processable deficit", async () => {
       const uw = await underwriter.getAddress();
       await fundUnderwriter(usd, backstop, uw, 10_000n * ONE);
       await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 10_000n * ONE);
@@ -326,15 +326,15 @@ describe("Backstop", () => {
         logs: [deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 0n)],
       });
       const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 0);
-      await expect(submitDeficit(proof)).to.be.revertedWith("Backstop: zero deficit");
+      await expect(submitDeficit(proof)).to.be.revertedWith("Backstop: no processable deficit");
     });
 
-    it("rejects when no coverage is available", async () => {
+    it("reverts with no processable deficit when no coverage is available", async () => {
       const txBytes = encodeEvmTransaction({
         logs: [deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 100n)],
       });
       const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 0);
-      await expect(submitDeficit(proof)).to.be.revertedWith("Backstop: no coverage available");
+      await expect(submitDeficit(proof)).to.be.revertedWith("Backstop: no processable deficit");
     });
   });
 
@@ -362,31 +362,31 @@ describe("Backstop", () => {
       expect(ev.totalSurrendered).to.equal(600n);
     });
 
-    it("rejects a surrender by the borrower who caused the deficit (self-dealing closed)", async () => {
+    it("rejects a surrender by the borrower who caused the deficit (self-dealing closed, no match)", async () => {
       const eventId = await setupEvent(1_000n);
       const b = await borrower.getAddress();
       const proof = await surrenderProofFor(eventId, b, 600n, { txIndex: 3 });
       await expect(claimSurrenderFor(borrower, eventId, proof)).to.be.revertedWith(
-        "Backstop: deficit user cannot claim",
+        "Backstop: no matching surrender",
       );
     });
 
-    it("rejects a surrender whose position was opened at/after the deficit block (snapshot enforcement)", async () => {
+    it("rejects a surrender whose position was opened at/after the deficit block (snapshot enforced, no match)", async () => {
       const eventId = await setupEvent(1_000n);
       const a = await depositorA.getAddress();
       const proof = await surrenderProofFor(eventId, a, 600n, { txIndex: 3, eligibleBlock: DEFICIT_HEIGHT });
       await expect(claimSurrenderFor(depositorA, eventId, proof)).to.be.revertedWith(
-        "Backstop: position not before deficit",
+        "Backstop: no matching surrender",
       );
     });
 
-    it("rejects claiming the same surrender proof twice (nullifier replay)", async () => {
+    it("rejects claiming the same surrender proof twice (nullifier replay, no match)", async () => {
       const eventId = await setupEvent(1_000n);
       const a = await depositorA.getAddress();
       const proof = await surrenderProofFor(eventId, a, 600n, { txIndex: 4 });
       await claimSurrenderFor(depositorA, eventId, proof);
       await expect(claimSurrenderFor(depositorA, eventId, proof)).to.be.revertedWith(
-        "Backstop: surrender already claimed",
+        "Backstop: no matching surrender",
       );
     });
 

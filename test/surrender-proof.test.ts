@@ -9,8 +9,8 @@
  */
 import { expect } from "chai";
 import { ethers } from "hardhat";
-import { Signer, keccak256, toUtf8Bytes } from "ethers";
-import { Backstop, InsuredVault, MockUSD, MockVerifier } from "../typechain-types";
+import { Signer, AbiCoder, keccak256, toUtf8Bytes } from "ethers";
+import { Backstop, InsuredVault, MockUSD, MockReentrantPoolToken__factory, MockVerifier } from "../typechain-types";
 
 import {
   encodeEvmTransaction,
@@ -221,22 +221,22 @@ describe("claimSurrender (Attested Surrender Receipts)", () => {
       );
     });
 
-    it("(5) reverts when the position was not opened strictly before the deficit (eligibleBlock >= ev.height)", async () => {
+    it("(5) rejects a surrender whose position opened at/after the deficit (eligibleBlock >= ev.height — no match)", async () => {
       const eventId = await setupEvent();
       const proof = await surrenderProof({ eventId, eligibleBlock: DEFICIT_HEIGHT }); // == height
 
       await expect(claimSurrenderFor(depositorA, eventId, proof)).to.be.revertedWith(
-        "Backstop: position not before deficit",
+        "Backstop: no matching surrender",
       );
     });
 
-    it("(6) bars the deficit user from claiming even if they held a vault position", async () => {
+    it("(6) bars the deficit user from claiming even if they held a vault position (no match)", async () => {
       const eventId = await setupEvent();
       const b = await borrower.getAddress();
       const proof = await surrenderProof({ eventId, owner: b, payoutAddr: b });
 
       await expect(claimSurrenderFor(borrower, eventId, proof)).to.be.revertedWith(
-        "Backstop: deficit user cannot claim",
+        "Backstop: no matching surrender",
       );
     });
 
@@ -247,7 +247,7 @@ describe("claimSurrender (Attested Surrender Receipts)", () => {
 
       await claimSurrenderFor(depositorA, eventId, proof);
       await expect(claimSurrenderFor(depositorA, eventId, proof)).to.be.revertedWith(
-        "Backstop: surrender already claimed",
+        "Backstop: no matching surrender",
       );
     });
 
@@ -260,7 +260,7 @@ describe("claimSurrender (Attested Surrender Receipts)", () => {
       });
 
       await expect(claimSurrenderFor(depositorA, eventId, proof)).to.be.revertedWith(
-        "Backstop: bad surrender",
+        "Backstop: no matching surrender",
       );
     });
 
@@ -381,7 +381,7 @@ describe("claimSurrender (Attested Surrender Receipts)", () => {
       await mineBlocks(Number(ev.expiryBlock) + 1 - (await ethers.provider.getBlockNumber()));
       const rc = await (await backstop.finalizeEvent(eventId)).wait();
       const finalized = rc!.logs.find((l: any) => l.fragment?.name === "EventFinalized") as any;
-      expect(Number(finalized!.args[0])).to.equal(0n); // dust 0 (1000 * 1000 / 4000 + 1000*3000/4000 = 250 + 750)
+      expect(finalized!.args[1]).to.equal(0n); // releasedAmount dust = C - (250 + 750) = 0
 
       const paidA = (await usd.balanceOf(a)) - beforeA;
       const paidB = (await usd.balanceOf(b)) - beforeB;
@@ -404,7 +404,55 @@ describe("claimSurrender (Attested Surrender Receipts)", () => {
       expect(await backstop.availableCoverage(SEPOLIA_USDC)).to.equal(100_000n * ONE);
     });
 
-    it("invariant 4: finalize is reentrancy-safe (finalized set before any transfer)", async () => {
+    it("invariant 4: finalize is reentrancy-safe — a pool-token transfer callback cannot re-finalize the event", async () => {
+      const [deployer] = await ethers.getSigners();
+      const reentrant = await new MockReentrantPoolToken__factory(deployer).deploy();
+      await reentrant.waitForDeployment();
+
+      // fresh stack whose pool token can re-enter Backstop.finalizeEvent on transfer
+      stack = await deployStack(true, await reentrant.getAddress());
+      usd = stack.usd;
+      backstop = stack.backstop;
+      vault = stack.vault;
+      mockVerifier = stack.mockVerifier;
+      signers = await ethers.getSigners();
+      [owner, underwriter, depositorA, depositorB, borrower, , , , , relayer] = signers;
+      await backstop.setClaimWindowBlocks(100);
+
+      const uw = await underwriter.getAddress();
+      await fundUnderwriter(usd, backstop, uw, 100_000n * ONE);
+      await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 100_000n * ONE);
+
+      const txBytes = encodeEvmTransaction({
+        logs: [deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 1_000n)],
+      });
+      const eventId = await submitDeficit(await makeProof(txBytes, DEFICIT_HEIGHT, 3));
+
+      const a = await depositorA.getAddress();
+      await claimSurrenderFor(
+        depositorA,
+        eventId,
+        await surrenderProof({ eventId, owner: a, principal: 500n, payoutAddr: a }),
+      );
+
+      const ev = await backstop.coverageEvent(eventId);
+      await mineBlocks(Number(ev.expiryBlock) + 1 - (await ethers.provider.getBlockNumber()));
+
+      // arm the reentrancy: the next pool-token transfer tries to finalize the SAME event
+      await reentrant.setReenter(await backstop.getAddress(), eventId);
+      await reentrant.setReenterEnabled(true);
+
+      // the nested finalizeEvent reverts (finalized already true) and rolls back the whole tx
+      await expect(backstop.finalizeEvent(eventId)).to.be.revertedWith("Backstop: already finalized");
+      await reentrant.setReenterEnabled(false);
+
+      // atomic rollback: the event is NOT finalized and no payout moved
+      const after = await backstop.coverageEvent(eventId);
+      expect(after.finalized).to.equal(false);
+      expect(await usd.balanceOf(a)).to.equal(0n);
+    });
+
+    it("invariant 4: double finalize reverts (already finalized)", async () => {
       const eventId = await setupEvent(1_000n);
       const a = await depositorA.getAddress();
       await claimSurrenderFor(depositorA, eventId, await surrenderProof({ eventId, owner: a, principal: 500n, payoutAddr: a }));
@@ -488,6 +536,139 @@ describe("claimSurrender (Attested Surrender Receipts)", () => {
 
       const ev = await backstop.coverageEvent(eventId);
       expect(ev.totalSurrendered).to.equal(400n);
+    });
+  });
+
+  // ================================================================ hardening fixes (§F1–§F3)
+  // One test per fix. Each FAILS on HEAD e8564b3 (pre-fix behavior) and passes with the
+  // hardening applied.
+
+  describe("hardening: §F1 self-dealing recipient bar (#1)", () => {
+    it("#1: surrender whose payoutAddr is the deficit user is NOT registered (check 6b)", async () => {
+      const eventId = await setupEvent(1_000n);
+      const a = await depositorA.getAddress();
+      const b = await borrower.getAddress(); // the deficit user
+      const proof = await surrenderProof({ eventId, owner: a, principal: 500n, payoutAddr: b });
+
+      await expect(claimSurrenderFor(depositorA, eventId, proof)).to.be.revertedWith(
+        "Backstop: no matching surrender",
+      );
+      const ev = await backstop.coverageEvent(eventId);
+      expect(ev.totalSurrendered).to.equal(0n);
+      expect(ev.claimedAmount).to.equal(0n);
+    });
+  });
+
+  describe("hardening: §F2 DoS-resistant + unique identity", () => {
+    async function fundedMarket(): Promise<void> {
+      const uw = await underwriter.getAddress();
+      await fundUnderwriter(usd, backstop, uw, 100_000n * ONE);
+      await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 100_000n * ONE);
+    }
+
+    it("#3: a foreign emitter's log with the SAME DeficitCreated signature is skipped, not fatal (no DoS)", async () => {
+      await fundedMarket();
+      const before = await backstop.eventCount();
+      const fakeEmitter = "0x2222222222222222222222222222222222222222";
+      const fakeAsset = "0x3333333333333333333333333333333333333333";
+      const txBytes = encodeEvmTransaction({
+        logs: [
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 1_000n), // real
+          deficitCreatedLog(fakeEmitter, await borrower.getAddress(), fakeAsset, 9_999_999n), // same signature, wrong emitter
+        ],
+      });
+      const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 3);
+      await backstop.connect(signers[0]).submitDeficitProof(
+        CHAIN_KEY,
+        proof.txHeight,
+        proof.txBytes,
+        proof.merkleProof.root,
+        proof.merkleProof.siblings,
+        proof.continuityProof.lowerEndpointDigest,
+        proof.continuityProof.roots,
+      );
+
+      expect(await backstop.eventCount()).to.equal(BigInt(before) + 1n); // exactly ONE event
+      const ev = await backstop.coverageEvent(before);
+      expect(ev.debtAsset).to.equal(SEPOLIA_USDC);
+      expect(ev.amountCreated).to.equal(1_000n);
+    });
+
+    it("#2: two DeficitCreated for the SAME debtAsset in one tx create exactly ONE event", async () => {
+      await fundedMarket();
+      const before = await backstop.eventCount();
+      const txBytes = encodeEvmTransaction({
+        logs: [
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 1_000n),
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 500n),
+        ],
+      });
+      const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 3);
+      await backstop.connect(signers[0]).submitDeficitProof(
+        CHAIN_KEY,
+        proof.txHeight,
+        proof.txBytes,
+        proof.merkleProof.root,
+        proof.merkleProof.siblings,
+        proof.continuityProof.lowerEndpointDigest,
+        proof.continuityProof.roots,
+      );
+
+      expect(await backstop.eventCount()).to.equal(BigInt(before) + 1n); // the second is skipped
+      const ev = await backstop.coverageEvent(before);
+      expect(ev.amountCreated).to.equal(1_000n); // the FIRST deficit wins
+      expect(ev.coveredAmount).to.equal(1_000n);
+    });
+  });
+
+  describe("hardening: §F3 epoch-roll guard (#4)", () => {
+    it("#4: deregisterMarket reverts with open coverage or capacity; passes when fully settled", async () => {
+      const uw = await underwriter.getAddress();
+      await fundUnderwriter(usd, backstop, uw, 100_000n * ONE);
+      await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 100_000n * ONE);
+
+      // capacity present, no open coverage → block (withdraw underwriting first)
+      await expect(backstop.connect(owner).deregisterMarket(SEPOLIA_USDC)).to.be.revertedWith(
+        "Backstop: capacity present; withdraw underwriting first",
+      );
+
+      // open coverage (committed/reserve > 0) → block even while capacity exists
+      const eventId = await setupEvent(1_000n);
+      const ev = await backstop.coverageEvent(eventId);
+      expect(ev.coveredAmount).to.equal(1_000n);
+      await expect(backstop.connect(owner).deregisterMarket(SEPOLIA_USDC)).to.be.revertedWith(
+        "Backstop: open coverage; finalize first",
+      );
+
+      // settle: finalize (no surrenders → full release), withdraw ALL capacity
+      await mineBlocks(Number(ev.expiryBlock) + 1 - (await ethers.provider.getBlockNumber()));
+      await backstop.finalizeEvent(eventId);
+      await backstop.connect(underwriter).withdrawUnderwriting(SEPOLIA_USDC, 100_000n * ONE + 100_000n * ONE);
+
+      // fully settled → deregister passes and the epoch can roll
+      await expect(backstop.connect(owner).deregisterMarket(SEPOLIA_USDC))
+        .to.emit(backstop, "MarketDeregistered")
+        .withArgs(SEPOLIA_USDC);
+      const m = await backstop.getMarket(SEPOLIA_USDC);
+      expect(m.registered).to.equal(false);
+      expect(m.capacity).to.equal(0n);
+    });
+  });
+
+  describe("hardening: §F1 domain-separated replay key (#7)", () => {
+    it("#7: replay keys are domain-separated by chainKey — the same nullifier on another chain is not poisoned", async () => {
+      const eventId = await setupEvent(1_000n);
+      const a = await depositorA.getAddress();
+      const proof = await surrenderProof({ eventId, owner: a, principal: 500n, payoutAddr: a });
+      await claimSurrenderFor(depositorA, eventId, proof); // registered under chainKey=1
+
+      const nullifier = keccak256(toUtf8Bytes("nullifier-0"));
+      const coder = AbiCoder.defaultAbiCoder();
+      const sKey1 = keccak256(coder.encode(["uint64", "bytes32"], [BigInt(CHAIN_KEY), nullifier]));
+      const sKey2 = keccak256(coder.encode(["uint64", "bytes32"], [BigInt(CHAIN_KEY + 1), nullifier]));
+      expect(sKey1).to.not.equal(sKey2); // the stored keys differ per chain
+      expect(await backstop.processedSurrenders(sKey1)).to.equal(true); // this chain consumed it
+      expect(await backstop.processedSurrenders(sKey2)).to.equal(false); // a different chain may still use it
     });
   });
 });

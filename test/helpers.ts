@@ -57,7 +57,7 @@ export interface DeployedStack {
  * at 0xFD2, deploy Backstop (with the decoder linked) wired to the precompile address, and
  * register the demo market (USDC on chain key 1, Aave Sepolia pool, vault, policyId).
  */
-export async function deployStack(registerMarket = true): Promise<DeployedStack> {
+export async function deployStack(registerMarket = true, poolTokenAddress?: string): Promise<DeployedStack> {
   const [deployer] = await ethers.getSigners();
 
   // 1. MockVerifier injected at the precompile address — Backstop talks to 0xFD2 for real.
@@ -78,9 +78,12 @@ export async function deployStack(registerMarket = true): Promise<DeployedStack>
   const decoder = await decoderFactory.deploy();
   await decoder.waitForDeployment();
 
-  // 3. Pool token + mock Aave market + InsuredVault.
-  const usd = await new MockUSD__factory(deployer).deploy();
-  await usd.waitForDeployment();
+  // 3. Pool token + mock Aave market + InsuredVault. `poolTokenAddress` overrides the pool
+  // token with a pre-deployed contract (e.g. the reentrancy mock) while keeping the same ABI.
+  const usd = poolTokenAddress
+    ? MockUSD__factory.connect(poolTokenAddress, deployer)
+    : await new MockUSD__factory(deployer).deploy();
+  if (!poolTokenAddress) await usd.waitForDeployment();
 
   const aavePool = await new MockAavePool__factory(deployer).deploy(await usd.getAddress());
   await aavePool.waitForDeployment();

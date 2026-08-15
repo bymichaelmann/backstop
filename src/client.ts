@@ -21,18 +21,16 @@ import {
 } from "../typechain-types";
 
 import { BackstopConfig, VERIFIER_ADDRESS, CHAIN_INFO_ADDRESS, DECODER_ADDRESS, loadConfig } from "./config";
-import { AttestcoinProof, CoverageEventView, DeficitCreatedEvent, LiquidationCallEvent, MarketView, SupplyEvent } from "./types";
+import { AttestcoinProof, CoverageEventView, DeficitCreatedEvent, LiquidationCallEvent, MarketView } from "./types";
 import {
   decodeDeficitCreated,
   decodeEvmTransaction,
   decodeLiquidationCall,
   decodePositionSurrendered,
-  decodeSupply,
   getLogsByEventSignature,
   DEFICIT_CREATED_SIG,
   LIQUIDATION_CALL_SIG,
   POSITION_SURRENDERED_SIG,
-  SUPPLY_SIG,
   DecodedEvmTransaction,
 } from "./evm-v1";
 
@@ -97,20 +95,6 @@ export class BackstopClient {
     return logs.map((l) => {
       const log = { address: l.address, topics: [...l.topics], data: l.data };
       return { txHash: l.transactionHash, blockNumber: l.blockNumber, log, ...decodeLiquidationCall(log) };
-    });
-  }
-
-  /** Fetch and decode Supply events from the source pool. */
-  async querySupply(fromBlock: number, toBlock: number): Promise<SupplyEvent[]> {
-    const logs = await this.sepolia.getLogs({
-      address: this.config.sourcePool,
-      topics: [SUPPLY_SIG],
-      fromBlock,
-      toBlock,
-    });
-    return logs.map((l) => {
-      const log = { address: l.address, topics: [...l.topics], data: l.data };
-      return { txHash: l.transactionHash, blockNumber: l.blockNumber, log, ...decodeSupply(log) };
     });
   }
 
@@ -273,8 +257,17 @@ export class BackstopClient {
     const decoded = decodeEvmTransaction(proof.txBytes);
     if (decoded.receipt.receiptStatus !== 1) return undefined;
     const logs = getLogsByEventSignature(decoded.receipt, POSITION_SURRENDERED_SIG);
-    if (logs.length === 0) return undefined;
-    return decodePositionSurrendered(logs[0]);
+    // §F5 (#8): filter by the REGISTERED vault BEFORE decoding — a fake log carrying the same
+    // signature from another emitter must not confuse the UI (the contract enforces this
+    // on-chain; this guard is UX). Without a configured vault we cannot attest the emitter,
+    // so we decode nothing rather than risk showing a foreign log as a real surrender.
+    if (!this.config.vaultAddress) return undefined;
+    const vaultAddr = getAddress(this.config.vaultAddress);
+    for (const log of logs) {
+      if (getAddress(log.address) !== vaultAddr) continue;
+      return decodePositionSurrendered(log);
+    }
+    return undefined;
   }
 
   /** Trigger the pro-rata distribution after the claim window. */

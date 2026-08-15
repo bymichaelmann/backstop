@@ -81,9 +81,13 @@ library MathLib {
 /// continuity proofs against the Creditcoin attestation chain. There is no price feed at any
 /// point: inception, trigger, payout.
 ///
-/// # Self-dealing is closed structurally
-/// The borrower who caused the deficit (the `user` of `DeficitCreated`) can never be paid,
-/// even if they held a vault position (`claimSurrender` check (6)).
+/// # Self-dealing is barred at the address level
+/// The borrower who caused the deficit (the `user` of `DeficitCreated`) can never name their
+/// own address as either the receipt owner (`claimSurrender` check (6)) or the `payoutAddr`
+/// (check (6b)) — a position whose owner or recipient IS the deficit user is skipped. The
+/// residual identity-level collusion (the borrower collecting through a DIFFERENT address they
+/// control) is not closable in an address-only cross-chain model and is a declared known limit
+/// (see README disclosures); it is not profitable because the accomplice forfeits real capital.
 contract Backstop {
     using MathLib for uint256;
 
@@ -268,7 +272,9 @@ contract Backstop {
     ///         which avoids the deploy circular dependency (the vault needs policyId at
     ///         construction). Re-registering after `deregisterMarket` with a NEW vault + NEW
     ///         policyId is the intended way to roll an epoch (old receipts fail the policyId
-    ///         check and cannot claim against the new epoch).
+    ///         check and cannot claim against the new epoch). An epoch roll is ONLY safe with
+    ///         the market fully settled (all events finalized and all underwriting withdrawn) —
+    ///         the `deregisterMarket` guard now enforces it.
     function registerMarket(
         address debtAsset,
         uint64 chainKey,
@@ -293,8 +299,11 @@ contract Backstop {
     }
 
     function deregisterMarket(address debtAsset) external onlyOwner {
-        require(markets[debtAsset].registered, "Backstop: not registered");
-        markets[debtAsset].registered = false;
+        Market storage m = markets[debtAsset];
+        require(m.registered, "Backstop: not registered");
+        require(m.committed == 0 && m.reserve == 0, "Backstop: open coverage; finalize first");
+        require(m.capacity == 0, "Backstop: capacity present; withdraw underwriting first");
+        m.registered = false;
         emit MarketDeregistered(debtAsset);
     }
 
@@ -375,23 +384,38 @@ contract Backstop {
         EvmV1Decoder.LogEntry[] memory logs = EvmV1Decoder.getLogsByEventSignature(receipt, DEFICIT_CREATED_SIG);
         require(logs.length > 0, "Backstop: no DeficitCreated event");
 
+        // #2: como máximo UN CoverageEvent por debtAsset por tx, para que (height,txIndex,policyId)
+        // sea una identidad de déficit ÚNICA. Se trackean los assets ya cubiertos en ESTA llamada.
+        address[] memory coveredAssets = new address[](logs.length);
+        uint256 coveredAssetsLen = 0;
+        bool any = false;
+
         for (uint256 i = 0; i < logs.length; i++) {
             EvmV1Decoder.LogEntry memory log = logs[i];
-            require(log.address_ == sourcePool, "Backstop: wrong emitter");
-            require(log.topics.length >= 3, "Backstop: malformed event");
+            if (log.address_ != sourcePool) continue;          // #3: saltear emisores ajenos (sin DoS)
+            if (log.topics.length < 3) continue;               // saltear malformados
             address deficitUser = address(uint160(uint256(log.topics[1])));
             address debtAsset = address(uint160(uint256(log.topics[2])));
             uint256 amountCreated = abi.decode(log.data, (uint256));
-            require(amountCreated > 0, "Backstop: zero deficit");
+            if (amountCreated == 0) continue;                  // saltear déficit cero
 
-            Market storage m = _requireMarket(debtAsset);
-            require(m.chainKey == chainKey, "Backstop: market on wrong chain");
-            require(m.sourcePool == sourcePool, "Backstop: market pool mismatch");
+            Market storage m = markets[debtAsset];
+            if (!m.registered) continue;                       // saltear mercado no registrado (sin DoS)
+            if (m.chainKey != chainKey) continue;
+            if (m.sourcePool != sourcePool) continue;
 
-            // M8: cache the available coverage once per event.
+            // #2: saltear un segundo déficit para un asset ya cubierto en esta tx
+            bool dup = false;
+            for (uint256 j = 0; j < coveredAssetsLen; j++) {
+                if (coveredAssets[j] == debtAsset) { dup = true; break; }
+            }
+            if (dup) continue;
+
             uint256 avail = _availableCoverage(m);
             uint256 coveredAmount = amountCreated < avail ? amountCreated : avail;
-            require(coveredAmount > 0, "Backstop: no coverage available");
+            if (coveredAmount == 0) continue;                  // saltear si no hay coverage (sin DoS)
+
+            coveredAssets[coveredAssetsLen++] = debtAsset;
 
             uint256 eventId = events.length;
             CoverageEvent storage ev = events.push();
@@ -406,10 +430,12 @@ contract Backstop {
 
             m.committed += coveredAmount;
             m.reserve += coveredAmount;
-            totalReserve += coveredAmount; // I5: counter instead of O(events) loop
+            totalReserve += coveredAmount; // I5: contador, no loop O(events)
+            any = true;
 
             emit DeficitProven(eventId, chainKey, blockHeight, txIndex, debtAsset, deficitUser, amountCreated, coveredAmount);
         }
+        require(any, "Backstop: no processable deficit");
     }
 
     // ==================================================================== surrender claims
@@ -449,22 +475,24 @@ contract Backstop {
         bool matched;
         for (uint256 i = 0; i < logs.length; i++) {
             EvmV1Decoder.LogEntry memory log = logs[i];
-            if (log.address_ != m.vault) continue; // (1) emitter must be the registered vault
-            if (log.topics.length < 4) continue;
+            if (log.address_ != m.vault) continue;            // (1) emisor = vault registrado
+            if (log.topics.length < 4) continue;              // nullifier, policyId, owner
             bytes32 nullifier = log.topics[1];
             bytes32 pid = log.topics[2];
             address sOwner = address(uint160(uint256(log.topics[3])));
             (uint64 deficitBlock, uint64 deficitTxIndex, uint256 principal, uint64 eligibleBlock, address payoutAddr)
                 = abi.decode(log.data, (uint64, uint64, uint256, uint64, address));
 
-            if (pid != m.policyId) continue; // (2) policy/epoch binding
-            if (deficitBlock != ev.height) continue; // (3) THIS deficit's block
-            if (deficitTxIndex != ev.txIndex) continue; // (4) + tx position → unique deficit identity
-            require(eligibleBlock < ev.height, "Backstop: position not before deficit"); // (5) snapshot soundness
-            require(sOwner != ev.deficitUser, "Backstop: deficit user cannot claim"); // (6) self-dealing bar
-            require(payoutAddr != address(0) && principal > 0, "Backstop: bad surrender");
-            require(!processedSurrenders[nullifier], "Backstop: surrender already claimed"); // (7) replay
-            processedSurrenders[nullifier] = true;
+            if (pid != m.policyId) continue;                  // (2) policy/epoch
+            if (deficitBlock != ev.height) continue;          // (3) block del déficit
+            if (deficitTxIndex != ev.txIndex) continue;       // (4) + posición en el bloque
+            if (eligibleBlock >= ev.height) continue;         // (5) snapshot: posición ANTES del déficit
+            if (sOwner == ev.deficitUser) continue;           // (6) self-dealing (owner)
+            if (payoutAddr == ev.deficitUser) continue;       // (6b/#1) self-dealing (recipiente)
+            if (payoutAddr == address(0) || principal == 0) continue; // bien formado
+            bytes32 sKey = keccak256(abi.encode(chainKey, nullifier)); // (7) replay, domain-separated por chain (#7)
+            if (processedSurrenders[sKey]) continue;
+            processedSurrenders[sKey] = true;
 
             ev.surrenders.push(SurrenderRecord(payoutAddr, principal));
             ev.totalSurrendered += principal;

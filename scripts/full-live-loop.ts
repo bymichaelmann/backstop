@@ -162,7 +162,12 @@ async function main() {
 
   // ------------------------------------------------------------------ 5. surrender the receipt (Sepolia)
   console.log("\n[5] vault.surrender — burn the receipt, emit PositionSurrendered");
-  const surrenderTx = await vaultClient.surrender(receiptId, deficitBlock, deficitTxIndex, me);
+  // §F4 (MINOR-1): pass the coords Backstop will actually compare against — ev.height ==
+  // dProof.headerNumber and ev.txIndex (from the precompile's calculateTxIndex), NOT the
+  // native Sepolia receipt (liqRc.blockNumber / liqRc.index). If they ever diverge, the
+  // native coords would burn the receipt against values the contract rejects → irreversible
+  // loss. The contract's own view is the only source of truth here.
+  const surrenderTx = await vaultClient.surrender(receiptId, Number(ev.height), Number(ev.txIndex), me);
   const sRc = await sepolia.getTransactionReceipt(surrenderTx);
   console.log(`    ✅ surrender ${surrenderTx} (block ${sRc?.blockNumber})`);
   const rec = await vaultClient.receipt(receiptId);

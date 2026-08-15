@@ -36,7 +36,7 @@ jobs:
   live-demo:
     name: Live demo (manual, requires keys)
     runs-on: ubuntu-latest
-    if: ${{ github.event_name == 'workflow_dispatch' && secrets.LIVE_RPC != '' }}
+    if: github.event_name == 'workflow_dispatch'
     environment: live
     steps:
       - uses: actions/checkout@v4

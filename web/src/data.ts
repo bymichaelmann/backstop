@@ -32,7 +32,7 @@ const POOL_ABI = [
   "function getReserveData(address) view returns (tuple(uint256,uint128,uint128,uint128,uint128,uint128,uint40,uint16,address,address,address,address,uint128))",
 ];
 const BACKSTOP_ABI = [
-  "function getMarket(address) view returns (tuple(bool,uint64,address,uint256,uint256,uint256,uint256))",
+  "function getMarket(address) view returns (tuple(bool,uint64,address,address,bytes32,uint256,uint256,uint256,uint256))",
   "function coverageEvent(uint256) view returns (tuple(uint64,uint64,uint64,address,address,uint256,uint256,uint256,uint256,uint256,bool))",
   "function eventCount() view returns (uint256)",
   "function DEFICIT_CREATED_SIG() view returns (bytes32)",
@@ -60,7 +60,7 @@ export interface BackstopSnapshot {
   committed?: bigint;
   losses?: bigint;
   reserve?: bigint;
-  events: { id: number; covered: bigint; claimed: bigint; totalProven: bigint; height: bigint; finalized: boolean }[];
+  events: { id: number; covered: bigint; claimed: bigint; totalSurrendered: bigint; height: bigint; finalized: boolean }[];
   error?: string;
 }
 
@@ -126,9 +126,9 @@ export async function backstopSnapshot(): Promise<BackstopSnapshot> {
       const ev = await bs.coverageEvent(i);
       events.push({
         id: i,
-        covered: ev[5],
-        claimed: ev[6],
-        totalProven: ev[7],
+        covered: ev[6],
+        claimed: ev[7],
+        totalSurrendered: ev[8],
         height: ev[1],
         finalized: ev[10],
       });
@@ -144,10 +144,10 @@ export async function backstopSnapshot(): Promise<BackstopSnapshot> {
       block,
       backstop: getAddress(cfg.backstopAddress),
       poolBalance,
-      capacity: m[3],
-      committed: m[4],
-      losses: m[5],
-      reserve: m[6],
+      capacity: m[5],
+      committed: m[6],
+      losses: m[7],
+      reserve: m[8],
       events,
     };
   } catch (e) {

@@ -159,7 +159,7 @@ export default function App() {
                   {backstop.events.map((e) => (
                     <li key={e.id} style={{ marginBottom: 8, border: "1px solid #1c2532", borderRadius: 6, padding: 8 }}>
                       <div><b>event #{e.id}</b> · deficit block {e.height.toString()} · {e.finalized ? "finalized" : "open"}</div>
-                      <div>covered {fmt(e.covered)} · claimed {fmt(e.claimed)} · proven supply {e.totalProven.toString()}</div>
+                      <div>covered {fmt(e.covered)} · claimed {fmt(e.claimed)} · surrendered {e.totalSurrendered.toString()}</div>
                     </li>
                   ))}
                 </ul>

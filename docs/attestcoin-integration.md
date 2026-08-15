@@ -79,22 +79,33 @@ Checks applied to every matching log:
 3. `amountCreated > 0` — a real deficit.
 4. the market keyed by `debtAsset` must be registered **for that chain and that pool**.
 
-### `Supply` — the claim proof
+### `PositionSurrendered` — the claim proof (Approach I)
 
 ```solidity
-event Supply(address indexed reserve, address user, address indexed onBehalfOf,
-             uint256 amount, uint16 indexed referralCode);
-// topics[1] = reserve, topics[2] = onBehalfOf, topics[3] = referralCode
-// data = abi.encode(address user, uint256 amount)
+event PositionSurrendered(bytes32 indexed nullifier, bytes32 indexed policyId,
+                         uint64 deficitBlock, uint64 deficitTxIndex,
+                         address indexed owner, uint256 principal,
+                         uint64 eligibleBlock, address payoutAddr);
+// topics = [sig, nullifier, policyId, ownerPadded]
+// data   = abi.encode(uint64 deficitBlock, uint64 deficitTxIndex, uint256 principal,
+//                     uint64 eligibleBlock, address payoutAddr)
 ```
 
-Note (verified against `aave-dao/aave-v3-origin`): the *supplier* is **not** indexed; the
-beneficiary is `onBehalfOf`. Claim checks:
+Emitted by the immutable `InsuredVault` (source chain) when a receipt is surrendered — the
+receipt is burned irreversibly. Claim checks (`Backstop.claimSurrender`):
 
-1. emitter == market source pool, `reserve == debtAsset` (the insured asset).
-2. `onBehalfOf == msg.sender` — you can only claim your own position.
-3. proof height < deficit height — supplied **before** the snapshot block.
-4. `msg.sender != event.deficitUser` — the borrower is structurally barred.
+1. emitter == `market.vault` — the registered InsuredVault.
+2. `policyId` == market policyId — epoch binding.
+3. `deficitBlock`/`deficitTxIndex` == the event's height/txIndex — binds this surrender to
+   exactly the one verified deficit (`(chainKey, height, txIndex)` is globally unique).
+4. `eligibleBlock < event.height` — the position existed strictly before the deficit
+   (`eligibleBlock` is stamped by the vault from its own block.number).
+5. `owner != event.deficitUser` — the borrower is structurally barred.
+6. `processedSurrenders[nullifier]` not set — one claim per receipt, ever.
+
+The `Supply` event is still decoded by the client (read-only frontend monitoring) but is **no
+longer part of the claim path** — the old claim-by-`Supply` model was retired (C1, see
+README "Auto red-teaming").
 
 ## 4. Merkle + continuity verification (what the precompile checks)
 
@@ -115,10 +126,11 @@ tests can build and verify proofs without a network; `MockVerifier` (injected at
 
 ## 5. Replay protection & keying
 
-- Deficit proofs: `processedQueries[keccak(chainKey, height, txIndex)]` — one submission per
-  proven transaction.
-- Claims: `processedClaims[keccak(eventId, chainKey, height, txIndex, claimant)]` — each
-  supply proof can be claimed once per person per event.
+- Deficit proofs: `processedQueries[keccak(chainKey, keccak(txBytes))]` — tx-intrinsic replay
+  key: the same transaction bytes can never be processed twice, regardless of how the prover
+  re-serves them.
+- Surrenders: `processedSurrenders[nullifier]` (contract-level) — a receipt is claimable
+  exactly once, ever; the vault's burn is the second, independent layer.
 
 ## 6. Why no oracle / price feed
 
@@ -128,8 +140,8 @@ Every decision point is a deterministic function of proven facts:
 |---|---|
 | Did bad debt happen? | `DeficitCreated` log inside a precompile-verified receipt |
 | How much? | `amountCreated` decoded from that log |
-| Who is covered? | `Supply` logs proven to predate the deficit |
-| How much does each get? | frozen pro-rata over proven supply |
-| Premiums? | underwriter-set bps × blocks elapsed |
+| Who is covered? | depositors who surrendered a pre-deficit receipt (`PositionSurrendered` proven) |
+| How much does each get? | frozen pro-rata over surrendered principal, capped at the covered amount |
+| Premiums? | none in v1 (see README disclosures) |
 
-The only external input in the entire system is an Ethereum transaction proven by Attestcoin.
+The only external inputs in the entire system are Ethereum transactions proven by Attestcoin.

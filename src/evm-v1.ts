@@ -23,12 +23,23 @@ export const coder = AbiCoder.defaultAbiCoder();
 
 export const DEFICIT_CREATED_SIG = keccak256(toUtf8Bytes("DeficitCreated(address,address,uint256)"));
 export const SUPPLY_SIG = keccak256(toUtf8Bytes("Supply(address,address,address,uint256,uint16)"));
+export const POSITION_SURRENDERED_SIG = keccak256(
+  toUtf8Bytes("PositionSurrendered(bytes32,bytes32,uint64,uint64,address,uint256,uint64,address)"),
+);
 export const LIQUIDATION_CALL_SIG = keccak256(
   toUtf8Bytes("LiquidationCall(address,address,address,uint256,uint256,address,bool)"),
 );
 export const TRANSFER_SIG = keccak256(toUtf8Bytes("Transfer(address,address,uint256)"));
 
 export const ZERO_HASH = "0x0000000000000000000000000000000000000000000000000000000000000000";
+
+export function zeroPad(addr: string): string {
+  return zeroPadValue(addr, 32);
+}
+
+export function zeroPadUint(value: number | bigint): string {
+  return zeroPadValue(toBeHex(BigInt(value)), 32);
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -181,14 +192,6 @@ export function getLogsByEventSignature(receipt: DecodedReceipt, eventSignature:
 // Aave v3 event log builders / decoders
 // ---------------------------------------------------------------------------
 
-export function zeroPad(addr: string): string {
-  return zeroPadValue(addr, 32);
-}
-
-export function zeroPadUint(value: number | bigint): string {
-  return zeroPadValue(toBeHex(BigInt(value)), 32);
-}
-
 /** Aave v3.1 `DeficitCreated(address indexed user, address indexed debtAsset, uint256 amountCreated)`. */
 export function deficitCreatedLog(
   emitter: string,
@@ -303,6 +306,67 @@ export function decodeLiquidationCall(log: LogFixture): LiquidationCallData {
     liquidatedCollateralAmount,
     liquidator,
     receiveAToken,
+  };
+}
+
+/**
+ * InsuredVault `PositionSurrendered(bytes32 indexed nullifier, bytes32 indexed policyId,
+ * uint64 deficitBlock, uint64 deficitTxIndex, address indexed owner, uint256 principal,
+ * uint64 eligibleBlock, address payoutAddr)`.
+ *
+ * EXACT layout — Backstop.claimSurrender and the vault decode this. Do not reorder.
+ * topics = [sig, nullifier, policyId, ownerPadded];
+ * data   = abi.encode(uint64 deficitBlock, uint64 deficitTxIndex, uint256 principal,
+ *                     uint64 eligibleBlock, address payoutAddr).
+ */
+export function positionSurrenderedLog(
+  vault: string,
+  nullifier: string,
+  policyId: string,
+  deficitBlock: number | bigint,
+  deficitTxIndex: number | bigint,
+  owner: string,
+  principal: bigint,
+  eligibleBlock: number | bigint,
+  payoutAddr: string,
+): LogFixture {
+  return {
+    address: vault,
+    topics: [POSITION_SURRENDERED_SIG, nullifier, policyId, zeroPad(owner)],
+    data: coder.encode(
+      ["uint64", "uint64", "uint256", "uint64", "address"],
+      [BigInt(deficitBlock), BigInt(deficitTxIndex), principal, BigInt(eligibleBlock), payoutAddr],
+    ),
+  };
+}
+
+export interface PositionSurrenderedData {
+  nullifier: string;
+  policyId: string;
+  deficitBlock: bigint;
+  deficitTxIndex: bigint;
+  owner: string;
+  principal: bigint;
+  eligibleBlock: bigint;
+  payoutAddr: string;
+}
+
+/** Decode a PositionSurrendered log (mirror of the vault event / Backstop decode). */
+export function decodePositionSurrendered(log: LogFixture): PositionSurrenderedData {
+  if (log.topics.length < 4) throw new Error("malformed PositionSurrendered log");
+  const [deficitBlock, deficitTxIndex, principal, eligibleBlock, payoutAddr] = coder.decode(
+    ["uint64", "uint64", "uint256", "uint64", "address"],
+    log.data,
+  );
+  return {
+    nullifier: log.topics[1],
+    policyId: log.topics[2],
+    owner: "0x" + log.topics[3].slice(26),
+    deficitBlock,
+    deficitTxIndex,
+    principal,
+    eligibleBlock,
+    payoutAddr,
   };
 }
 

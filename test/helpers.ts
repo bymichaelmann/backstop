@@ -16,27 +16,46 @@ import {
   Backstop,
   MockVerifier,
   MockVerifier__factory,
+  MockAavePool__factory,
+  MockAToken__factory,
+  MockAavePool,
+  MockAToken,
+  InsuredVault__factory,
+  InsuredVault,
 } from "../typechain-types";
+import { AbiCoder, keccak256 } from "ethers";
+
+const coder = AbiCoder.defaultAbiCoder();
 
 export const VERIFIER_ADDRESS = "0x0000000000000000000000000000000000000FD2";
 export const CHAIN_KEY = 1;
-/** The real Aave V3 Sepolia pool (from the spike fixture) — reused as the demo source pool. */
-export const AAVE_SEPOLIA_POOL = getAddress("0x6Ae43d3271ff6888e7Fc43Fd7321a503ff738951");
-/** Real Sepolia USDC (the debt asset in the spike liquidation fixture). */
-export const SEPOLIA_USDC = getAddress("0x94a9d9ac8a22534e3faca9f4e7f2e2cf85d5e4c8");
+/** The PROJECT-DEPLOYED Aave V3 Sepolia pool (from the live run) — reused as the demo source pool. */
+export const AAVE_SEPOLIA_POOL = getAddress("0x5AD28d41589Eb7843D738Ef3b1c52A701F7A63C0");
+/** Mock USDC (6 dec) — the debt asset of the project market. */
+export const SEPOLIA_USDC = getAddress("0x98Fcde5E98980Fdf3877E699a12925e7f14B9032");
+
+/** The canonical policyId binding a vault to its market (mirror of src/config.ts). */
+export function policyIdOf(chainKey: number, sourcePool: string, debtAsset: string): string {
+  return keccak256(coder.encode(["uint64", "address", "address"], [BigInt(chainKey), sourcePool, debtAsset]));
+}
+
+export const POLICY_ID = policyIdOf(CHAIN_KEY, AAVE_SEPOLIA_POOL, SEPOLIA_USDC);
 
 export interface DeployedStack {
   mockVerifier: MockVerifier;
   usd: MockUSD;
   backstop: Backstop;
+  aavePool: MockAavePool;
+  aToken: MockAToken;
+  vault: InsuredVault;
   owner: string;
   deployer: string;
 }
 
 /**
- * Deploy MockUSD + EvmV1Decoder, inject MockVerifier at 0xFD2, deploy Backstop (with the
- * decoder linked) wired to the precompile address, and register the demo market (USDC on
- * chain key 1, Aave Sepolia pool).
+ * Deploy MockUSD + EvmV1Decoder + MockAavePool/MockAToken + InsuredVault, inject MockVerifier
+ * at 0xFD2, deploy Backstop (with the decoder linked) wired to the precompile address, and
+ * register the demo market (USDC on chain key 1, Aave Sepolia pool, vault, policyId).
  */
 export async function deployStack(registerMarket = true): Promise<DeployedStack> {
   const [deployer] = await ethers.getSigners();
@@ -59,10 +78,25 @@ export async function deployStack(registerMarket = true): Promise<DeployedStack>
   const decoder = await decoderFactory.deploy();
   await decoder.waitForDeployment();
 
-  // 3. Pool token + Backstop (library linked).
+  // 3. Pool token + mock Aave market + InsuredVault.
   const usd = await new MockUSD__factory(deployer).deploy();
   await usd.waitForDeployment();
 
+  const aavePool = await new MockAavePool__factory(deployer).deploy(await usd.getAddress());
+  await aavePool.waitForDeployment();
+  const aToken = MockAToken__factory.connect(await aavePool.aToken(), deployer);
+
+  const vault = await new InsuredVault__factory(deployer).deploy(
+    await aavePool.getAddress(),
+    await usd.getAddress(),
+    await aToken.getAddress(),
+    POLICY_ID,
+    0, // eligibilityDelayBlocks — demo value
+  );
+  await vault.waitForDeployment();
+  await aavePool.setVault(await vault.getAddress());
+
+  // 4. Backstop (library linked).
   const backstop = await new Backstop__factory(
     { "@gluwa/usc-contracts/contracts/decoding/EvmV1Decoder.sol:EvmV1Decoder": await decoder.getAddress() },
     deployer,
@@ -71,13 +105,16 @@ export async function deployStack(registerMarket = true): Promise<DeployedStack>
 
   if (registerMarket) {
     await backstop.setSourcePool(CHAIN_KEY, AAVE_SEPOLIA_POOL);
-    await backstop.registerMarket(SEPOLIA_USDC, CHAIN_KEY, AAVE_SEPOLIA_POOL);
+    await backstop.registerMarket(SEPOLIA_USDC, CHAIN_KEY, AAVE_SEPOLIA_POOL, await vault.getAddress(), POLICY_ID);
   }
 
   return {
     mockVerifier: mockVerifierAtPrecompile,
     usd,
     backstop,
+    aavePool,
+    aToken,
+    vault,
     owner: deployer.address,
     deployer: deployer.address,
   };
@@ -93,6 +130,18 @@ export async function fundUnderwriter(
   const signer = await ethers.getSigner(who);
   await usd.mint(who, amount);
   await usd.connect(signer).approve(await backstop.getAddress(), amount);
+}
+
+/** Mint + approve the vault's insured asset so an address can deposit through the vault. */
+export async function fundVaultDepositor(
+  usd: MockUSD,
+  vault: InsuredVault,
+  who: string,
+  amount: bigint,
+): Promise<void> {
+  const signer = await ethers.getSigner(who);
+  await usd.mint(who, amount);
+  await usd.connect(signer).approve(await vault.getAddress(), amount);
 }
 
 /** Mine `n` blocks on the local chain (deterministic premium accrual tests). */

@@ -5,10 +5,15 @@
  * docs/testnet-deployment.md). Uses the pre-deployed EvmV1Decoder at 0x731c…F9f as the
  * linked library by default; set DEPLOY_DECODER=1 to deploy a fresh one.
  *
+ * DEPLOY ORDER: the InsuredVault is deployed FIRST on Sepolia (scripts/deploy-vault.ts) —
+ * the market needs the vault address at registration. The policyId (keccak256 of
+ * chainKey/sourcePool/debtAsset) is computed here identically to the vault's constructor,
+ * so no address-dependent circularity exists (see Backstop.registerMarket).
+ *
  *   ENABLE_LIVE=1 npx hardhat run scripts/deploy.ts --network cc3
  */
 import hre from "hardhat";
-import { loadConfig, DECODER_ADDRESS, VERIFIER_ADDRESS } from "../src/config";
+import { loadConfig, computePolicyId, DECODER_ADDRESS, VERIFIER_ADDRESS } from "../src/config";
 
 async function main() {
   const cfg = loadConfig();
@@ -21,13 +26,21 @@ async function main() {
     console.error("❌ PRIVATE_KEY is not set. Refusing to deploy without a funded key.");
     process.exit(1);
   }
+  if (!cfg.vaultAddress) {
+    console.error("❌ VAULT_ADDRESS is not set — deploy the InsuredVault on Sepolia first:");
+    console.error("   ENABLE_LIVE=1 npx hardhat run scripts/deploy-vault.ts --network sepolia");
+    process.exit(1);
+  }
+
+  const policyId = computePolicyId(cfg.chainKey, cfg.sourcePool, cfg.debtAsset);
 
   const [deployer] = await hre.ethers.getSigners();
   const network = await hre.ethers.provider.getNetwork();
   console.log(`\n🔑 Deployer:   ${deployer.address}`);
   console.log(`   Network:    ${network.name} (chainId ${network.chainId})`);
   console.log(`   Source:     chainKey=${cfg.chainKey} pool=${cfg.sourcePool}`);
-  console.log(`   Market:     debtAsset=${cfg.debtAsset}`);
+  console.log(`   Market:     debtAsset=${cfg.debtAsset} vault=${cfg.vaultAddress}`);
+  console.log(`   PolicyId:   ${policyId}`);
   console.log(`   Verifier:   ${VERIFIER_ADDRESS}`);
 
   // --- EvmV1Decoder (link target) ---
@@ -65,8 +78,8 @@ async function main() {
 
   // --- configure ---
   await backstop.setSourcePool(cfg.chainKey, cfg.sourcePool);
-  await backstop.registerMarket(cfg.debtAsset, cfg.chainKey, cfg.sourcePool);
-  console.log(`✅ Registered market ${cfg.debtAsset} on chainKey ${cfg.chainKey} (pool ${cfg.sourcePool})`);
+  await backstop.registerMarket(cfg.debtAsset, cfg.chainKey, cfg.sourcePool, cfg.vaultAddress, policyId);
+  console.log(`✅ Registered market ${cfg.debtAsset} on chainKey ${cfg.chainKey} (pool ${cfg.sourcePool}, vault ${cfg.vaultAddress}, policyId ${policyId})`);
 
   console.log(`\n📋 Copy this block into .env:\n`);
   console.log(`BACKSTOP_ADDRESS=${backstopAddress}`);
@@ -74,6 +87,8 @@ async function main() {
   console.log(`DECODER_ADDRESS=${decoderAddress}`);
   console.log(`SOURCE_POOL=${cfg.sourcePool}`);
   console.log(`DEBT_ASSET=${cfg.debtAsset}`);
+  console.log(`VAULT_ADDRESS=${cfg.vaultAddress}`);
+  console.log(`POLICY_ID=${policyId}`);
   console.log(`CHAIN_KEY=${cfg.chainKey}\n`);
 }
 

@@ -4,7 +4,7 @@
  * This is the credibility artifact: the proof in `test/fixtures/real-sepolia-liquidation-proof.json`
  * is the genuine Attestcoin proof of the genuine Aave V3 Sepolia liquidation tx
  * `0xf62ad3115eb3dd89e28813ac59a9d1cc850048a9c064e79b2d6ae8f83eae10cb`
- * (block 11452567 → attested header 11460759, txIndex 73).
+ * (Sepolia block 11460759 = attested header, txIndex 73).
  *
  * Steps, in order:
  *  1. Offline EvmV1 decode of txBytes → LiquidationCall fields (no network).
@@ -48,8 +48,8 @@ async function main() {
   console.log("  Backstop — replay of the REAL Sepolia liquidation proof");
   console.log("═".repeat(72));
   console.log(`\n  tx:          ${proof.txHash}`);
-  console.log(`  source block: ${proof.txIndex === 73 ? "11452567 (txIndex 73)" : "see fixture"}`);
-  console.log(`  attested:    header ${proof.headerNumber}, txIndex ${proof.txIndex}, ${proof.merkleProof.siblings.length} merkle siblings, ${proof.continuityProof.roots.length} continuity roots`);
+  console.log(`  source block: ${proof.headerNumber} (the attested header — same block)`);
+  console.log(`  txIndex:     ${proof.txIndex}, ${proof.merkleProof.siblings.length} merkle siblings, ${proof.continuityProof.roots.length} continuity roots`);
   console.log(`  txBytes:     ${(proof.txBytes.length - 2) / 2} bytes`);
 
   // --- 1. offline decode ---

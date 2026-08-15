@@ -3,23 +3,24 @@
  *
  * The MockVerifier is injected at the real precompile address (0x…0FD2) and all proofs are
  * built offline with the canonical Keccak Merkle + continuity scheme (see
- * `test/fixtures/encoded-transactions.ts`).
+ * `test/fixtures/encoded-transactions.ts`). The claim model under test is the Attested
+ * Surrender Receipts model (Approach I): claim-by-`Supply`-event and premiums were REMOVED in
+ * the C1/C2 rework — see test/surrender-proof.test.ts for the full binding-check suite.
  */
 import { expect } from "chai";
 import { ethers } from "hardhat";
-import { Signer } from "ethers";
+import { Signer, keccak256, toUtf8Bytes } from "ethers";
 import { Backstop, MockUSD, MockVerifier } from "../typechain-types";
 
 import {
   encodeEvmTransaction,
   deficitCreatedLog,
-  supplyLog,
+  positionSurrenderedLog,
   liquidationCallLog,
   transferLog,
   buildProof,
   registerProofFixture,
   FullProofFixture,
-  LogFixture,
 } from "./fixtures/encoded-transactions";
 import {
   deployStack,
@@ -28,6 +29,7 @@ import {
   CHAIN_KEY,
   AAVE_SEPOLIA_POOL,
   SEPOLIA_USDC,
+  POLICY_ID,
 } from "./helpers";
 
 const ONE = 1_000_000n; // 1 "dollar" in 6-decimals
@@ -45,7 +47,7 @@ describe("Backstop", () => {
   let borrower: Signer;
 
   const DEFICIT_HEIGHT = 1000;
-  const SUPPLY_HEIGHT = 900;
+  const SURRENDER_HEIGHT = 1100;
 
   beforeEach(async () => {
     stack = await deployStack(true);
@@ -59,10 +61,6 @@ describe("Backstop", () => {
     await backstop.setClaimWindowBlocks(100);
   });
 
-  async function ownerAddress(): Promise<string> {
-    return owner.getAddress();
-  }
-
   /** Build + register a proof fixture for an arbitrary encoded tx. */
   async function makeProof(txBytes: string, height: number, txIndex = 0): Promise<FullProofFixture> {
     const proof = buildProof(txBytes, height, txIndex);
@@ -70,10 +68,7 @@ describe("Backstop", () => {
     return proof;
   }
 
-  async function submitDeficit(
-    proof: FullProofFixture,
-    opts: { signer?: Signer } = {},
-  ): Promise<any> {
+  async function submitDeficit(proof: FullProofFixture, opts: { signer?: Signer } = {}): Promise<any> {
     const who = opts.signer ?? signers[0];
     return backstop.connect(who).submitDeficitProof(
       CHAIN_KEY,
@@ -86,12 +81,54 @@ describe("Backstop", () => {
     );
   }
 
-  async function claimFor(
+  /** Create a funded market + a verified deficit event; returns the eventId. */
+  async function setupEvent(covered: bigint): Promise<number> {
+    const uw = await underwriter.getAddress();
+    await fundUnderwriter(usd, backstop, uw, 100_000n * ONE);
+    await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 100_000n * ONE);
+
+    const txBytes = encodeEvmTransaction({
+      logs: [deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, covered)],
+    });
+    const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 1);
+    const rc = await submitDeficit(proof);
+    const receipt = await rc.wait();
+    const ev = receipt!.logs.find((l: any) => l.fragment?.name === "DeficitProven");
+    return Number(ev!.args[0]);
+  }
+
+  /** Build a surrender proof for a receipt owner against an event. */
+  async function surrenderProofFor(
+    eventId: number,
+    who: string,
+    principal: bigint,
+    opts: { payoutAddr?: string; eligibleBlock?: number; txIndex?: number; emitter?: string } = {},
+  ): Promise<FullProofFixture> {
+    const ev = await backstop.coverageEvent(eventId);
+    const txBytes = encodeEvmTransaction({
+      logs: [
+        positionSurrenderedLog(
+          opts.emitter ?? (await stack.vault.getAddress()),
+          keccak256(toUtf8Bytes(`nullifier-${eventId}-${opts.txIndex ?? 1}-${who}`)),
+          POLICY_ID,
+          Number(ev.height),
+          Number(ev.txIndex),
+          who,
+          principal,
+          opts.eligibleBlock ?? DEFICIT_HEIGHT - 100,
+          opts.payoutAddr ?? who,
+        ),
+      ],
+    });
+    return makeProof(txBytes, SURRENDER_HEIGHT, opts.txIndex ?? 1);
+  }
+
+  async function claimSurrenderFor(
     who: Signer,
     eventId: number,
     proof: FullProofFixture,
   ): Promise<any> {
-    return backstop.connect(who).claim(
+    return backstop.connect(who).claimSurrender(
       eventId,
       CHAIN_KEY,
       proof.txHeight,
@@ -162,55 +199,6 @@ describe("Backstop", () => {
     });
   });
 
-  describe("premiums", () => {
-    it("accrues linearly per block at the underwriter's rate and withdraws", async () => {
-      const uw = await underwriter.getAddress();
-      await fundUnderwriter(usd, backstop, uw, 10_000n * ONE);
-      await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 10_000n * ONE);
-      await backstop.connect(underwriter).setPremiumRate(SEPOLIA_USDC, 500); // 5% APY
-
-      await mineBlocks(10_512); // ~0.5% of a year at 5% APY → ~0.025% of principal
-      const u = await backstop.getUnderwriter(uw, SEPOLIA_USDC);
-      // the withdraw tx itself lands one block after the last accrual update
-      const dt = BigInt((await ethers.provider.getBlockNumber()) + 1 - Number(u.lastUpdateBlock));
-      const expected = (10_000n * ONE * 500n * dt) / (2_102_400n * 10_000n);
-      await backstop.connect(underwriter).withdrawPremiums(SEPOLIA_USDC);
-
-      const after = await backstop.getUnderwriter(uw, SEPOLIA_USDC);
-      expect(after.premiumAccrued).to.equal(0n);
-      expect(await usd.balanceOf(uw)).to.equal(expected);
-      expect(expected).to.be.greaterThan(2_400_000n);
-      expect(expected).to.be.lessThan(2_600_000n);
-    });
-
-    it("rejects premium rates above the cap", async () => {
-      await fundUnderwriter(usd, backstop, await underwriter.getAddress(), ONE);
-      await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, ONE);
-      await expect(
-        backstop.connect(underwriter).setPremiumRate(SEPOLIA_USDC, 10_001),
-      ).to.be.revertedWith("Backstop: rate too high");
-    });
-
-    it("rate changes only affect future accrual", async () => {
-      const uw = await underwriter.getAddress();
-      await fundUnderwriter(usd, backstop, uw, 10_000n * ONE);
-      await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 10_000n * ONE);
-
-      await mineBlocks(1_051_200); // half a year at 0 bps → 0
-      await backstop.connect(underwriter).setPremiumRate(SEPOLIA_USDC, 1000); // 10% APY
-      await mineBlocks(1_051_200); // half a year at 10% → 5%
-
-      const u = await backstop.getUnderwriter(uw, SEPOLIA_USDC);
-      const dt = BigInt((await ethers.provider.getBlockNumber()) + 1 - Number(u.lastUpdateBlock));
-      const expected = (10_000n * ONE * 1000n * dt) / (2_102_400n * 10_000n);
-      await backstop.connect(underwriter).withdrawPremiums(SEPOLIA_USDC);
-      expect(await usd.balanceOf(uw)).to.equal(expected);
-      // ~5% of principal
-      expect(expected).to.be.greaterThan(490_000_000n);
-      expect(expected).to.be.lessThan(510_000_000n);
-    });
-  });
-
   describe("deficit proof → payout commitment", () => {
     it("happy path: verifies the proof, decodes the event, commits coverage", async () => {
       const uw = await underwriter.getAddress();
@@ -238,6 +226,7 @@ describe("Backstop", () => {
       const market = await backstop.getMarket(SEPOLIA_USDC);
       expect(market.committed).to.equal(amount);
       expect(market.reserve).to.equal(amount);
+      expect(await backstop.totalReserve()).to.equal(amount);
       expect(await backstop.availableCoverage(SEPOLIA_USDC)).to.equal(10_000n * ONE - amount);
     });
 
@@ -260,7 +249,7 @@ describe("Backstop", () => {
       expect(ev.amountCreated).to.equal(amount);
     });
 
-    it("rejects a second submission of the same proof (replay protection)", async () => {
+    it("rejects a second submission of the same proof (intrinsic replay key — same txBytes)", async () => {
       const uw = await underwriter.getAddress();
       await fundUnderwriter(usd, backstop, uw, 10_000n * ONE);
       await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 10_000n * ONE);
@@ -271,6 +260,22 @@ describe("Backstop", () => {
       const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 2);
       await submitDeficit(proof);
       await expect(submitDeficit(proof)).to.be.revertedWith("Backstop: already processed");
+    });
+
+    it("rejects the same txBytes re-served at a DIFFERENT txIndex (replay key is tx-intrinsic)", async () => {
+      const uw = await underwriter.getAddress();
+      await fundUnderwriter(usd, backstop, uw, 10_000n * ONE);
+      await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 10_000n * ONE);
+
+      const txBytes = encodeEvmTransaction({
+        logs: [deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 100n)],
+      });
+      const proof1 = await makeProof(txBytes, DEFICIT_HEIGHT, 2);
+      await submitDeficit(proof1);
+
+      // same txBytes, different index/block → must still be rejected
+      const proof2 = await makeProof(txBytes, DEFICIT_HEIGHT, 5);
+      await expect(submitDeficit(proof2)).to.be.revertedWith("Backstop: already processed");
     });
 
     it("rejects a failed receipt (status 0)", async () => {
@@ -331,150 +336,109 @@ describe("Backstop", () => {
       const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 0);
       await expect(submitDeficit(proof)).to.be.revertedWith("Backstop: no coverage available");
     });
-
-    it("rejects a market registered for a different source pool", async () => {
-      const otherPool = "0x3333333333333333333333333333333333333333";
-      await backstop.registerMarket(SEPOLIA_USDC, CHAIN_KEY, otherPool);
-
-      const uw = await underwriter.getAddress();
-      await fundUnderwriter(usd, backstop, uw, 10_000n * ONE);
-      await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 10_000n * ONE);
-
-      const txBytes = encodeEvmTransaction({
-        logs: [deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 100n)],
-      });
-      const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 0);
-      await expect(submitDeficit(proof)).to.be.revertedWith("Backstop: market pool mismatch");
-    });
   });
 
-  describe("claims (proof-of-supply) and final distribution", () => {
-    async function setupEvent(covered: bigint): Promise<number> {
-      const uw = await underwriter.getAddress();
-      await fundUnderwriter(usd, backstop, uw, 100_000n * ONE);
-      await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 100_000n * ONE);
-
-      const txBytes = encodeEvmTransaction({
-        logs: [deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, covered)],
-      });
-      const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 1);
-      const rc = await submitDeficit(proof);
-      const receipt = await rc.wait();
-      const ev = receipt!.logs.find((l: any) => l.fragment?.name === "DeficitProven");
-      return Number(ev!.args[0]);
-    }
-
-    async function supplyProofFor(who: string, amount: bigint, opts: { height?: number; txIndex?: number } = {}): Promise<FullProofFixture> {
-      const txBytes = encodeEvmTransaction({
-        logs: [supplyLog(AAVE_SEPOLIA_POOL, SEPOLIA_USDC, who, who, amount, 0)],
-      });
-      return makeProof(txBytes, opts.height ?? SUPPLY_HEIGHT, opts.txIndex ?? 0);
-    }
-
-    it("registers a claimant's proven supply (claim-by-proof)", async () => {
+  describe("surrender claims and final distribution", () => {
+    it("registers a surrendered receipt (claim-by-surrender)", async () => {
       const eventId = await setupEvent(1_000n);
       const a = await depositorA.getAddress();
-      const proof = await supplyProofFor(a, 600n, { height: 900, txIndex: 5 });
+      const proof = await surrenderProofFor(eventId, a, 600n, { txIndex: 5 });
 
-      await expect(claimFor(depositorA, eventId, proof))
-        .to.emit(backstop, "SupplyProven")
-        .withArgs(BigInt(eventId), a, 600n);
+      await expect(claimSurrenderFor(depositorA, eventId, proof))
+        .to.emit(backstop, "SurrenderRegistered")
+        .withArgs(BigInt(eventId), keccak256(toUtf8Bytes(`nullifier-${eventId}-5-${a}`)), a, 600n);
 
-      expect(await backstop.claimantSupplyOf(eventId, a)).to.equal(600n);
       const ev = await backstop.coverageEvent(eventId);
-      expect(ev.totalProvenSupply).to.equal(600n);
+      expect(ev.totalSurrendered).to.equal(600n);
     });
 
-    it("accumulates multiple supply events for the same depositor", async () => {
+    it("accumulates multiple surrenders for the same event", async () => {
       const eventId = await setupEvent(1_000n);
       const a = await depositorA.getAddress();
-      await claimFor(depositorA, eventId, await supplyProofFor(a, 400n, { txIndex: 1 }));
-      await claimFor(depositorA, eventId, await supplyProofFor(a, 200n, { txIndex: 2 }));
-      expect(await backstop.claimantSupplyOf(eventId, a)).to.equal(600n);
+      const b = await depositorB.getAddress();
+      await claimSurrenderFor(depositorA, eventId, await surrenderProofFor(eventId, a, 400n, { txIndex: 1 }));
+      await claimSurrenderFor(depositorB, eventId, await surrenderProofFor(eventId, b, 200n, { txIndex: 2 }));
       const ev = await backstop.coverageEvent(eventId);
-      expect(ev.totalProvenSupply).to.equal(600n);
+      expect(ev.totalSurrendered).to.equal(600n);
     });
 
-    it("rejects a claim by the borrower who caused the deficit (self-dealing closed)", async () => {
+    it("rejects a surrender by the borrower who caused the deficit (self-dealing closed)", async () => {
       const eventId = await setupEvent(1_000n);
       const b = await borrower.getAddress();
-      // the borrower was a depositor too — still barred
-      const proof = await supplyProofFor(b, 600n, { txIndex: 3 });
-      await expect(claimFor(borrower, eventId, proof)).to.be.revertedWith(
+      const proof = await surrenderProofFor(eventId, b, 600n, { txIndex: 3 });
+      await expect(claimSurrenderFor(borrower, eventId, proof)).to.be.revertedWith(
         "Backstop: deficit user cannot claim",
       );
     });
 
-    it("rejects a supply proof after the deficit block (snapshot enforcement)", async () => {
+    it("rejects a surrender whose position was opened at/after the deficit block (snapshot enforcement)", async () => {
       const eventId = await setupEvent(1_000n);
       const a = await depositorA.getAddress();
-      const proof = await supplyProofFor(a, 600n, { height: DEFICIT_HEIGHT + 1, txIndex: 3 });
-      await expect(claimFor(depositorA, eventId, proof)).to.be.revertedWith(
-        "Backstop: supply must predate deficit",
+      const proof = await surrenderProofFor(eventId, a, 600n, { txIndex: 3, eligibleBlock: DEFICIT_HEIGHT });
+      await expect(claimSurrenderFor(depositorA, eventId, proof)).to.be.revertedWith(
+        "Backstop: position not before deficit",
       );
     });
 
-    it("rejects a supply where the claimant is not the onBehalfOf beneficiary", async () => {
+    it("rejects claiming the same surrender proof twice (nullifier replay)", async () => {
       const eventId = await setupEvent(1_000n);
       const a = await depositorA.getAddress();
-      const b = await depositorB.getAddress();
-      // A supplies on behalf of B; only B can claim
-      const txBytes = encodeEvmTransaction({
-        logs: [supplyLog(AAVE_SEPOLIA_POOL, SEPOLIA_USDC, a, b, 600n, 0)],
-      });
-      const proof = await makeProof(txBytes, SUPPLY_HEIGHT, 6);
-      await expect(claimFor(depositorA, eventId, proof)).to.be.revertedWith(
-        "Backstop: no matching supply",
-      );
-      // and B can claim it
-      await expect(claimFor(depositorB, eventId, proof)).to.emit(backstop, "SupplyProven");
-    });
-
-    it("rejects claiming the same supply proof twice", async () => {
-      const eventId = await setupEvent(1_000n);
-      const a = await depositorA.getAddress();
-      const proof = await supplyProofFor(a, 600n, { txIndex: 4 });
-      await claimFor(depositorA, eventId, proof);
-      await expect(claimFor(depositorA, eventId, proof)).to.be.revertedWith(
-        "Backstop: claim already processed",
+      const proof = await surrenderProofFor(eventId, a, 600n, { txIndex: 4 });
+      await claimSurrenderFor(depositorA, eventId, proof);
+      await expect(claimSurrenderFor(depositorA, eventId, proof)).to.be.revertedWith(
+        "Backstop: surrender already claimed",
       );
     });
 
-    it("distributes exact pro-rata shares on finalize (frozen denominator)", async () => {
+    it("distributes full principal when W <= C and releases the remainder to the pool", async () => {
       const eventId = await setupEvent(1_000n);
       const a = await depositorA.getAddress();
       const b = await depositorB.getAddress();
 
-      await claimFor(depositorA, eventId, await supplyProofFor(a, 600n, { txIndex: 1 }));
-      await claimFor(depositorB, eventId, await supplyProofFor(b, 400n, { txIndex: 2 }));
+      await claimSurrenderFor(depositorA, eventId, await surrenderProofFor(eventId, a, 300n, { txIndex: 1 }));
+      await claimSurrenderFor(depositorB, eventId, await surrenderProofFor(eventId, b, 200n, { txIndex: 2 }));
 
       const ev = await backstop.coverageEvent(eventId);
-      const expiry = Number(ev.expiryBlock);
-      const current = await ethers.provider.getBlockNumber();
-      await mineBlocks(expiry + 1 - current);
+      await mineBlocks(Number(ev.expiryBlock) + 1 - (await ethers.provider.getBlockNumber()));
 
       await expect(backstop.finalizeEvent(eventId))
         .to.emit(backstop, "EventFinalized")
-        .withArgs(BigInt(eventId), 0n);
+        .withArgs(BigInt(eventId), 500n);
 
-      // A: 60%, B: 40% of the 1_000 covered
-      expect(await usd.balanceOf(a)).to.equal(600n);
-      expect(await usd.balanceOf(b)).to.equal(400n);
+      expect(await usd.balanceOf(a)).to.equal(300n);
+      expect(await usd.balanceOf(b)).to.equal(200n);
 
       const after = await backstop.coverageEvent(eventId);
       expect(after.finalized).to.equal(true);
-      expect(after.claimedAmount).to.equal(1_000n);
+      expect(after.claimedAmount).to.equal(500n);
       const market = await backstop.getMarket(SEPOLIA_USDC);
       expect(market.committed).to.equal(0n);
       expect(market.reserve).to.equal(0n);
+      expect(await backstop.totalReserve()).to.equal(0n);
     });
 
-    it("releases unclaimed coverage back to the pool when nobody claims", async () => {
+    it("pro-rates when W > C and never pays more than the covered amount", async () => {
+      const eventId = await setupEvent(1_000n);
+      const a = await depositorA.getAddress();
+      const b = await depositorB.getAddress();
+
+      // W = 4_000 > C = 1_000
+      await claimSurrenderFor(depositorA, eventId, await surrenderProofFor(eventId, a, 1_000n, { txIndex: 1 }));
+      await claimSurrenderFor(depositorB, eventId, await surrenderProofFor(eventId, b, 3_000n, { txIndex: 2 }));
+
+      const ev = await backstop.coverageEvent(eventId);
+      await mineBlocks(Number(ev.expiryBlock) + 1 - (await ethers.provider.getBlockNumber()));
+      await backstop.finalizeEvent(eventId);
+
+      // 1000 * 1000 / 4000 = 250 ; 1000 * 3000 / 4000 = 750 → Σ = 1000 = C
+      expect(await usd.balanceOf(a)).to.equal(250n);
+      expect(await usd.balanceOf(b)).to.equal(750n);
+    });
+
+    it("releases unclaimed coverage back to the pool when nobody surrenders", async () => {
       const eventId = await setupEvent(1_000n);
       const ev = await backstop.coverageEvent(eventId);
-      const expiry = Number(ev.expiryBlock);
-      const current = await ethers.provider.getBlockNumber();
-      await mineBlocks(expiry + 1 - current);
+      await mineBlocks(Number(ev.expiryBlock) + 1 - (await ethers.provider.getBlockNumber()));
 
       await backstop.finalizeEvent(eventId);
       const market = await backstop.getMarket(SEPOLIA_USDC);
@@ -489,39 +453,23 @@ describe("Backstop", () => {
     it("blocks claims after the window closes", async () => {
       const eventId = await setupEvent(1_000n);
       const a = await depositorA.getAddress();
-      const proof = await supplyProofFor(a, 600n, { txIndex: 7 });
+      const proof = await surrenderProofFor(eventId, a, 600n, { txIndex: 7 });
 
       const ev = await backstop.coverageEvent(eventId);
-      const expiry = Number(ev.expiryBlock);
-      const current = await ethers.provider.getBlockNumber();
-      await mineBlocks(expiry + 1 - current);
+      await mineBlocks(Number(ev.expiryBlock) + 1 - (await ethers.provider.getBlockNumber()));
 
-      await expect(claimFor(depositorA, eventId, proof)).to.be.revertedWith(
-        "Backstop: claim window closed",
+      await expect(claimSurrenderFor(depositorA, eventId, proof)).to.be.revertedWith(
+        "Backstop: window closed",
       );
-    });
-
-    it("releases a non-zero remainder when claims do not fill the coverage", async () => {
-      const eventId = await setupEvent(1_000n);
-      const a = await depositorA.getAddress();
-      await claimFor(depositorA, eventId, await supplyProofFor(a, 600n, { txIndex: 1 }));
-
-      const ev = await backstop.coverageEvent(eventId);
-      const expiry = Number(ev.expiryBlock);
-      const current = await ethers.provider.getBlockNumber();
-      await mineBlocks(expiry + 1 - current);
-
-      await backstop.finalizeEvent(eventId);
-      // A's full registered supply is 100% of proven supply → gets everything; no remainder.
-      expect(await usd.balanceOf(a)).to.equal(1_000n);
     });
   });
 
   describe("permissions & lifecycle", () => {
     it("restricts owner functions to the owner", async () => {
       const stranger = signers[9];
+      const vaultAddr = await stack.vault.getAddress();
       await expect(
-        backstop.connect(stranger).registerMarket(SEPOLIA_USDC, CHAIN_KEY, AAVE_SEPOLIA_POOL),
+        backstop.connect(stranger).registerMarket(SEPOLIA_USDC, CHAIN_KEY, AAVE_SEPOLIA_POOL, vaultAddr, POLICY_ID),
       ).to.be.revertedWith("Backstop: not owner");
       await expect(backstop.connect(stranger).setSourcePool(CHAIN_KEY, AAVE_SEPOLIA_POOL)).to.be.revertedWith(
         "Backstop: not owner",
@@ -541,9 +489,6 @@ describe("Backstop", () => {
         "Backstop: paused",
       );
       await expect(
-        backstop.connect(underwriter).withdrawPremiums(SEPOLIA_USDC),
-      ).to.be.revertedWith("Backstop: paused");
-      await expect(
         backstop.connect(underwriter).withdrawUnderwriting(SEPOLIA_USDC, ONE),
       ).to.be.revertedWith("Backstop: paused");
 
@@ -551,6 +496,34 @@ describe("Backstop", () => {
       await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, ONE);
       const market = await backstop.getMarket(SEPOLIA_USDC);
       expect(market.capacity).to.equal(ONE);
+    });
+
+    it("market registration is immutable per epoch (re-register while registered reverts)", async () => {
+      const other = signers[8];
+      const vaultAddr = await stack.vault.getAddress();
+      await expect(
+        backstop.connect(owner).registerMarket(SEPOLIA_USDC, CHAIN_KEY, AAVE_SEPOLIA_POOL, vaultAddr, POLICY_ID),
+      ).to.be.revertedWith("Backstop: already registered");
+
+      // different source pool ALSO cannot take over an already-registered asset
+      const otherPool = "0x3333333333333333333333333333333333333333";
+      await expect(
+        backstop.connect(owner).registerMarket(SEPOLIA_USDC, CHAIN_KEY, otherPool, vaultAddr, POLICY_ID),
+      ).to.be.revertedWith("Backstop: already registered");
+      void other;
+    });
+
+    it("deregister then re-register with a new vault + policyId is the epoch roll", async () => {
+      const other = signers[8];
+      const otherAddr = await other.getAddress();
+      const newPolicy = keccak256(toUtf8Bytes("epoch-2-policy"));
+      await backstop.deregisterMarket(SEPOLIA_USDC);
+      await backstop.registerMarket(SEPOLIA_USDC, CHAIN_KEY, AAVE_SEPOLIA_POOL, otherAddr, newPolicy);
+
+      const m = await backstop.getMarket(SEPOLIA_USDC);
+      expect(m.registered).to.equal(true);
+      expect(m.vault).to.equal(otherAddr);
+      expect(m.policyId).to.equal(newPolicy);
     });
 
     it("lets the owner sweep non-pool tokens and only free pool-token balance", async () => {
@@ -571,12 +544,29 @@ describe("Backstop", () => {
       ).to.be.revertedWith("Backstop: sweep would break coverage");
     });
 
+    it("sweep cannot drain principal even with no open events", async () => {
+      const uw = await underwriter.getAddress();
+      await fundUnderwriter(usd, backstop, uw, 10_000n * ONE);
+      await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 10_000n * ONE);
+
+      const ownerAddr = await ownerAddress();
+      // totalPrincipal = 10_000 → only a balance ABOVE that is sweepable (0 here)
+      await expect(
+        backstop.connect(owner).sweep(await usd.getAddress(), ownerAddr, 1n),
+      ).to.be.revertedWith("Backstop: sweep would break coverage");
+    });
+
     it("deregisters markets", async () => {
-      const other = (await signers[8].getAddress());
-      await backstop.registerMarket(other, CHAIN_KEY, AAVE_SEPOLIA_POOL);
+      const other = await signers[8].getAddress();
+      await backstop.registerMarket(other, CHAIN_KEY, AAVE_SEPOLIA_POOL, other, POLICY_ID);
       await backstop.deregisterMarket(other);
       const m = await backstop.getMarket(other);
       expect(m.registered).to.equal(false);
     });
   });
 });
+
+async function ownerAddress(): Promise<string> {
+  const signers = await ethers.getSigners();
+  return signers[0].getAddress();
+}

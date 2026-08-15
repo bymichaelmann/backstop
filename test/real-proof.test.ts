@@ -3,7 +3,7 @@
  *
  * Uses the REAL Attestcoin proof of the REAL Aave V3 Sepolia liquidation transaction
  * `0xf62ad3115eb3dd89e28813ac59a9d1cc850048a9c064e79b2d6ae8f83eae10cb`
- * (pool 0x6Ae43d3271ff6888e7Fc43Fd7321a503ff738951, block 11452567, txIndex 73), captured
+ * (pool 0x6Ae43d3271ff6888e7Fc43Fd7321a503ff738951, block 11460759 = attested header, txIndex 73), captured
  * live from the CC3 proof builder and saved at `test/fixtures/real-sepolia-liquidation-proof.json`.
  *
  * What is asserted here is exactly what the spike verified on-chain:
@@ -188,11 +188,13 @@ describe("Real Attestcoin proof fixture (Sepolia liquidation)", () => {
     const backstopAtPrecompile = stack.backstop.connect(await ethers.getSigner(stack.owner));
     // (verify view on the real precompile address — eth_call semantics)
     const [signer] = await ethers.getSigners();
+    // claimSurrender with eventId 0 (no event exists) → reverts; the decode+filter path is
+    // exercised end-to-end by test/surrender-proof.test.ts with synthetic proofs.
     await expect(
-      backstopAtPrecompile.claim.staticCall(
+      backstopAtPrecompile.claimSurrender.staticCall(
         0,
         CHAIN_KEY,
-        fixture.headerNumber - 1,
+        fixture.headerNumber,
         fixture.txBytes,
         fixture.merkleProof.root,
         fixture.merkleProof.siblings,

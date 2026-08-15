@@ -7,55 +7,91 @@ collateral than the debt), Backstop pays the affected depositors — and **nobod
 claim**. The blockchain testifies and the contract pays.
 
 Underwriters deposit stablecoins into a pool on Creditcoin backing one curated lending market.
-They set their own premium rate in basis points. There is **no oracle, no committee, no vote,
-no price feed** anywhere in the system: inception, premium, trigger and payout. The only external
-input is an Ethereum transaction, proven by the Attestcoin protocol on Creditcoin.
+There is **no oracle, no committee, no vote, no price feed** anywhere in the system: inception,
+trigger and payout. The only external inputs are Ethereum transactions, proven by the Attestcoin
+protocol on Creditcoin.
 
 ```
-┌───────────────────────────┐        ┌──────────────────────────────┐
-│  Ethereum Sepolia         │        │  Creditcoin CC3 testnet      │
-│                           │        │                              │
-│  Aave v3 pool emits       │        │  Backstop (ASC)              │
-│  DeficitCreated(user,     │───────▶│  1. anyone submits the       │
-│  debtAsset, amount)       │ proof  │     inclusion proof          │
-│                           │        │  2. Attestcoin precompile    │
-│  depositor's Supply tx    │───────▶│     verifies (~1 block)      │
-│  (before the deficit)     │ proof  │  3. contract decodes the     │
-│                           │        │     event, commits payout    │
-│                           │        │  4. depositors claim pro-    │
-│                           │        │     rata by proof of supply  │
-└───────────────────────────┘        └──────────────────────────────┘
+┌────────────────────────────┐        ┌──────────────────────────────┐
+│  Ethereum Sepolia          │        │  Creditcoin CC3 testnet      │
+│                            │        │                              │
+│  InsuredVault (immutable)  │        │  Backstop (ASC)              │
+│  - deposits through it     │        │  1. anyone submits the       │
+│  - supplies to Aave, mints │        │     deficit inclusion proof  │
+│    a NON-TRANSFERABLE      │───────▶│  2. Attestcoin precompile    │
+│    receipt                 │ proof  │     verifies                 │
+│  - Aave pool emits         │        │  3. contract decodes         │
+│    DeficitCreated(user,    │        │     DeficitCreated → event   │
+│    debtAsset, amount)      │        │  4. depositor SURRENDERS the │
+│  - depositor surrenders    │───────▶│     receipt (Sepolia) and    │
+│    the receipt →           │ proof  │     proves the surrender     │
+│    PositionSurrendered     │        │  5. pays the payoutAddr      │
+└────────────────────────────┘        └──────────────────────────────┘
 ```
 
 - **The trigger is a proven on-chain event, not a feed.** `DeficitCreated` is emitted by Aave
   v3.1+ when a liquidation creates bad debt. Anyone can submit the Attestcoin inclusion proof of
   that transaction; the BlockProver precompile verifies it natively on Creditcoin and the
-  contract pays — in the same transaction.
-- **Self-dealing is closed structurally.** The borrower who caused the deficit can never be a
-  beneficiary. Depositors claim by proving — with a second inclusion proof — that they supplied
-  the insured asset *before* the deficit block.
-- **Claims are pro-rata and deterministic.** Claimants register their proven supply during a
-  window; once it closes, anyone can trigger the distribution: each claimant gets
-  `supply / total proven supply × covered amount`, computed on-chain from a frozen denominator.
+  contract commits coverage — in the same transaction.
+- **Eligibility is a one-time consumable capability, not a snapshot.** Depositors deposit
+  through an immutable `InsuredVault` on Ethereum that supplies to Aave and mints a
+  non-transferable receipt. To claim, the depositor *surrenders* the receipt — the vault burns
+  it irreversibly and emits `PositionSurrendered`. Backstop pays only against an Attestcoin
+  proof of that surrender. Because eligibility is a capability that immutable source-chain code
+  consumes atomically, a **withdrawn, flash-supplied, or recycled position has no live receipt
+  to surrender**.
+- **Self-dealing is closed structurally.** The borrower who caused the deficit can never be
+  paid, even if they held a vault position.
+- **Claims are pro-rata and deterministic.** Surrendered receipts are registered during a
+  window; once it closes, anyone can trigger the distribution: each surrenderer gets
+  `min(principal, covered × principal / total surrendered)`, computed on-chain from a frozen
+  denominator. The contract never pays more than the covered amount.
 
-## Why this design
+## Auto red-teaming (why not proof-of-Supply?)
 
-Live aToken balances are not readable cross-chain — no one can snapshot "who held what" at the
-deficit block from Creditcoin. The honest, fully-provable model is to let each depositor prove
-their own `Supply` event (which is on the source chain and attested by Creditcoin) and compute
-shares against the total proven supply. Every number in the system is either a proven on-chain
-fact or a deterministic computation over one.
+Our first design proved a past `Supply` event as the claim weight. We red-teamed it and found
+that proving a Supply *event* proves a **flow**, not a **balance at the deficit block** —
+exploitable by exited/flash/recycled positions. The Attestcoin precompile proves transaction
+inclusion, not account state, so a storage-proof snapshot is impossible on this stack. We
+redesigned around the primitive that *is* available: **make holding a position a consumable
+on-chain capability, provable by the inclusion of the tx that consumes it.**
+
+> Oracle-free, parametric, and now genuinely per-depositor: the trigger is a cryptographically
+> proven Aave bad-debt event; payouts go pro-rata to depositors who prove they surrendered a
+> real, pre-deficit position; no committee, vote, or price feed anywhere.
+
+The security invariants that make this sound (each with a deterministic test) are enumerated in
+[`ARCHITECTURE.md`](ARCHITECTURE.md#security-invariants): the C1 attack classes, snapshot
+soundness (`eligibleBlock < deficit block`), no over-payment, no double-claim, anti-front-run,
+and solvency.
+
+## Disclosures (honesty bar — read before using)
+
+1. **Burn-then-miss-window:** surrender is irreversible on Ethereum; if the surrender proof is
+   not finalized on CC3 within the claim window, the position is forfeited with no payout. Not
+   fully closable cross-chain (Ethereum can't read CC3) — the demo uses a comfortable window.
+2. **Surrendered collateral disposition** (subrogation) is out of scope in v1 — surrendered
+   aTokens are locked in the vault.
+3. **No premium/yield model** in v1 (underwriters provide altruistic/demo capital); aToken
+   interest accrues to the vault as surplus.
+4. **Trust relocation, not elimination:** the vault is new unaudited custody code; Backstop
+   inherits Aave's source-chain governance risk (a malicious pool proxy upgrade could forge
+   `DeficitCreated`). Backstop insures the *occurrence* of the proven deficit event, not that
+   the deficit remains outstanding at payout, and paying a CC3 address does not itself
+   recapitalize Aave — settlement-token basis risk applies.
+5. **Coverage limited to vault opt-in depositors**, not all Aave suppliers.
 
 ## Repository layout
 
 ```
-contracts/            Backstop.sol (the ASC), interfaces, mocks
-src/                  BackstopClient (ProofBuilder + ChainInfo + contract), EvmV1 decode mirror
-scripts/              deploy, replay-real-liquidation, demo, aave scenario
-test/                 deterministic tests + the real-proof fixture
+contracts/            Backstop.sol (the ASC), InsuredVault.sol (source-chain receipt vault), interfaces, mocks
+src/                  BackstopClient + VaultClient (ProofBuilder + ChainInfo + contracts), EvmV1 decode mirror
+scripts/              deploy-vault, deploy, full-live-loop, demo, replay-real-liquidation, aave scenario
+test/                 deterministic tests + real-proof fixtures (deficit + surrender)
 web/                  split-screen demo frontend (Vite + React)
 docs/                 attestcoin-integration, spike verdict, testnet deployment runbook
-aave-v3-origin/       submodule (tag v3.3.0) — the demo market codebase
+aave-v3-origin/       submodule (tag v3.3.0) — the demo market codebase (never compiled here;
+                      the vault uses only the minimal IAavePool/IERC20 interfaces)
 ```
 
 ## Getting started
@@ -68,14 +104,14 @@ npx hardhat compile
 npx hardhat test          # deterministic, no RPC, no keys
 ```
 
-The deterministic suite includes the **real-proof fixture test**: the genuine Attestcoin proof of
-a real Aave V3 Sepolia liquidation transaction
-(`0xf62ad3115eb3dd89e28813ac59a9d1cc850048a9c064e79b2d6ae8f83eae10cb`, pool
-`0x6Ae43d3271ff6888e7Fc43Fd7321a503ff738951`) is decoded, its Merkle proof re-computed and the
-exact `LiquidationCall` values asserted — the same values the spike verified on-chain via
-`eth_call` against the CC3 precompile.
+The deterministic suite includes **real-proof fixture tests**: the genuine Attestcoin proof of a
+real Aave V3 Sepolia liquidation transaction
+(`0xf62ad3115eb3dd89e28813ac59a9d1cc850048a9c064e79b2d6ae8f83eae10cb`) **and** the genuine
+proof of the live-run `PositionSurrendered` tx (`0xb2b5c911…c5a564`) are decoded offline, their
+Merkle proofs re-computed and the exact event values asserted — the same values the live run
+verified on-chain.
 
-Replay that proof yourself (no keys needed):
+Replay the deficit-side proof yourself (no keys needed):
 
 ```bash
 npx hardhat run scripts/replay-real-liquidation.ts
@@ -86,17 +122,19 @@ It decodes the fixture offline, re-computes the Merkle root, then runs the read-
 
 ## Running the full product (live)
 
-Everything live is **gated** behind `ENABLE_LIVE=1` and a funded key — see
-[`docs/testnet-deployment.md`](docs/testnet-deployment.md) for the complete runbook: faucets,
-deploying the demo Aave v3.1 market on Sepolia, crashing the mock oracle, creating the real
-`DeficitCreated`, and running the demo.
+Everything live is **gated** behind `ENABLE_LIVE=1` and funded keys — see
+[`docs/testnet-deployment.md`](docs/testnet-deployment.md) for the complete runbook. The one-shot
+loop (deposit → deficit → surrender → claim → payout) is:
 
 ```bash
-# 1. deploy Backstop on CC3
+# 1. deploy the InsuredVault on Sepolia (needs VAULT_ADDRESS later)
+ENABLE_LIVE=1 npx hardhat run scripts/deploy-vault.ts --network sepolia
+
+# 2. deploy Backstop on CC3
 ENABLE_LIVE=1 npx hardhat run scripts/deploy.ts --network cc3
 
-# 2. after the aave scenario creates a deficit:
-DEFICIT_TX_HASH=0x… SUPPLY_TX_HASH=0x… ENABLE_LIVE=1 npx hardhat run scripts/demo.ts
+# 3. run the full loop (creates its own fresh deficit)
+ENABLE_LIVE=1 npx hardhat run scripts/full-live-loop.ts
 ```
 
 ## Frontend
@@ -105,19 +143,21 @@ DEFICIT_TX_HASH=0x… SUPPLY_TX_HASH=0x… ENABLE_LIVE=1 npx hardhat run scripts
 cd web && npm install && npm run dev
 ```
 
-Split-screen: left pane reads the Aave market on Sepolia (liquidation / deficit events), right
-pane reads the Backstop policy on CC3 (pool balance, capacity, coverage events). When no
-contract is configured it shows the last **real** proof (the fixture) with its decode. Everything
-displayed is real on-chain data.
+Split-screen: left pane reads the Aave market on Sepolia (liquidation / deficit / supply
+events), right pane reads the Backstop policy on CC3 (pool balance, capacity, coverage events).
+When no contract is configured it shows the last **real** proof (the fixture) with its decode.
+Everything displayed is real on-chain data.
 
 ## Documentation
 
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — system design, pool math, claim model
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — system design, the surrender↔deficit binding,
+  security invariants
 - [`docs/attestcoin-integration.md`](docs/attestcoin-integration.md) — the precompile, EvmV1
   encoding, receipt decoding, security checks
 - [`docs/spike.md`](docs/spike.md) — the gate verdict: the real proof, the real `eth_call`
   results, the verified decode
 - [`docs/testnet-deployment.md`](docs/testnet-deployment.md) — live runbook for the tester
+- [`RUN-LOG.md`](RUN-LOG.md) — the verified live run with real tx hashes
 
 ## License
 

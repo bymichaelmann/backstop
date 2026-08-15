@@ -1,60 +1,64 @@
-# RUN-LOG — verified live MVP run
+# RUN-LOG — verified live run: Attested Surrender Receipts (Approach I)
 
-**Date:** 2026-08-13
-**Result:** a real Aave v3.3 bad-debt event on Ethereum Sepolia was proven, via a genuine
-Attestcoin inclusion proof, to the Backstop contract on Creditcoin CC3 testnet, which paid out
-the full deficit to the depositor — end to end, oracle-free, no committee, no vote.
+**Date:** 2026-08-14
+**Result:** the full Approach-I loop ran end-to-end on REAL chains with TWO genuine Attestcoin
+inclusion proofs:
 
-This log records the exact addresses and transaction hashes of that run so anyone can reproduce
-it. For the reproducible procedure see [`docs/testnet-deployment.md`](docs/testnet-deployment.md);
-for the market-deploy script see [`deploy/aave-market/README.md`](deploy/aave-market/README.md);
-for the bad-debt scenario see [`scripts/aave/scenario/`](scripts/aave/scenario/).
+```
+vault.deposit (Sepolia) → fresh DeficitCreated (Sepolia) → submitDeficitProof (CC3)
+→ vault.surrender (Sepolia) → claimSurrender (CC3) → finalizeEvent (CC3) → payout
+```
+
+The Backstop paid the depositor the full covered deficit (**+1,399,990,492 bUSD = 1,399.99**)
+against a proven, surrendered, pre-deficit vault receipt. Oracle-free, no committee, no vote —
+the trigger and the claim are both cryptographically proven Ethereum transactions.
+
+This log records the exact addresses and transaction hashes so anyone can reproduce it. For the
+reproducible procedure see [`docs/testnet-deployment.md`](docs/testnet-deployment.md); for the
+claim model and its security invariants see [`README.md`](README.md) and
+[`ARCHITECTURE.md`](ARCHITECTURE.md).
+
+> Historical note: the repository's previous live run (2026-08-13) proved the OLD claim model
+> (claim-by-`Supply`-event), which was red-teamed and retired (C1 — a Supply event proves a
+> flow, not a balance at the deficit block). Its hashes are preserved in the commit history of
+> this file; the record below is the current, security-reviewed model.
 
 ## Actors
 
 | Role | Address |
 |---|---|
-| deployer / depositor / liquidator (main wallet) | `0x4039F90e1B7E5C1CBCb00D33B33FbabeF9ce0Fac` |
-| borrower (fresh throwaway account) | `0x70A93B8a30BF898A43B2042614cC02A341c24A39` |
+| deployer / depositor / liquidator / payout recipient (main wallet) | `0x4039F90e1B7E5C1CBCb00D33B33FbabeF9ce0Fac` |
+| borrower (fresh throwaway, created by the live loop) | `0xFBD11FC53c92854c1770acC60af7a71caf56174f` |
 
 ## What is real vs mock
 
-- **Real:** the entire Aave v3.3.0 market (Pool, PoolConfigurator, ACLManager, AaveOracle,
-  liquidation logic), the `DeficitCreated` event and the resulting protocol deficit, the
-  Attestcoin inclusion proof and its verification by the on-chain BlockProver precompile on CC3,
-  and the Backstop coverage payout.
+- **Real:** the Aave v3.3.0 market (Pool, PoolConfigurator, ACLManager, AaveOracle,
+  liquidation logic, `DeficitCreated` event, protocol deficit), the **InsuredVault** (deposit →
+  receipt → surrender), BOTH Attestcoin inclusion proofs (deficit + surrender) and their
+  verification by the on-chain BlockProver precompile on CC3, and the Backstop coverage payout.
 - **Mock:** only the two test ERC20s (`USDC`, `MCOL`) and the two settable aggregators
   (`usdcSource`, `collSource`) — they stand in for a testnet asset and its oracle feed, which is
   normal for testnets. Nothing in the proof path or the payout path is mocked.
 
 ---
 
-## Sepolia (chainId 11155111) — real Aave v3.3 market + real DeficitCreated
+## Sepolia (chainId 11155111) — Aave v3.3 market + InsuredVault
 
-Market deployed by [`deploy/aave-market/DeployBackstopMarket.s.sol`](deploy/aave-market/DeployBackstopMarket.s.sol).
-
-### Market addresses
+### Addresses
 
 | Contract | Address |
 |---|---|
-| Pool | `0x5AD28d41589Eb7843D738Ef3b1c52A701F7A63C0` |
-| PoolConfigurator | `0x0a97CE6aae524f33Ae7d7894B90700B31155F8A6` |
-| ACLManager | `0x601A5666000FA37Cd3604C9d7B6db02c161D3f5B` |
-| AaveOracle | `0xa6894b741fDb2D14f1420B7Ab5DD2d07B6Cc85C0` |
+| Pool (emits `DeficitCreated`) | `0x5AD28d41589Eb7843D738Ef3b1c52A701F7A63C0` |
+| Mock USDC (6 dec, debt asset) | `0x98Fcde5E98980Fdf3877E699a12925e7f14B9032` |
+| Mock MCOL (18 dec, collateral) | `0x684D65cEad1b7EB5D64646D7a3133B4Ca4024274` |
+| collSource (settable aggregator) | `0x53012C09F7b5f820FDb8fCa036492a8aaaAA4Bd0` |
 | ProtocolDataProvider | `0xeA02654105EdE342bbBd8ED93E02CdB9022Edb08` |
-| DefaultInterestRateStrategy | `0x273387a52fBDB027fAD4E638f4cd44bAC94DFd79` |
-| Treasury | `0x840bE0EF3b56FE2cf5D50156c9f2442473c0F874` |
-| aToken impl | `0x980c5BF5909Ed14ACA7dDcFC89e56f5F2fBfaEa6` |
-| variableDebtToken impl | `0x2af01C284405cF90549288e3C59442c263d41480` |
+| **InsuredVault** (new) | `0x88ac49B722D47E72Aa0e364aef0D9672d914d67B` |
+| aToken (fetched via ProtocolDataProvider) | `0x438223a5723c2D4746F685d2cD113461875687C4` |
 
-### Mock assets & price sources
-
-| Asset / source | Address | Notes |
-|---|---|---|
-| USDC (6 dec, debt asset) | `0x98Fcde5E98980Fdf3877E699a12925e7f14B9032` | borrowable, not collateral |
-| MCOL (18 dec, collateral) | `0x684D65cEad1b7EB5D64646D7a3133B4Ca4024274` | 75% LTV / 80% LT / 5% bonus |
-| usdcSource (aggregator, $1) | `0xa835a31DcD42c86Dc4f2C4a3E1d46aA0f46f58dF` | fixed $1 |
-| collSource (settable aggregator) | `0x53012C09F7b5f820FDb8fCa036492a8aaaAA4Bd0` | $2000 → crashed to $0.01 |
+Vault config: `pool=0x5AD2…A63C0`, `asset=0x98Fc…B9032`, `policyId=0x0c1735…2cdd6`,
+`eligibilityDelayBlocks=0` (demo; production recommendation ≥ a few minutes of blocks to defeat
+mempool front-running of a visible deficit).
 
 ### Transactions (all status success)
 
@@ -62,16 +66,14 @@ Explorer: `https://sepolia.etherscan.io/tx/<hash>`
 
 | Step | Detail | Block | Tx hash |
 |---|---|---|---|
-| supply | main supplies 1,000,000 USDC, onBehalfOf main | 11482772 | `0x1cc044ebdeb6c0e001bcd5f7c49d430b941c6f61d2aca4fd651e92eab8be791e` |
-| borrow | borrower borrows 1,400 USDC | 11482779 | `0xa085447f7498b90609833bfa684a3fb29f657ce5816495ac92ce43748f9c324a` |
-| crash | collSource `setAnswer` → $0.01 | 11482783 | `0xaadaaab46a5abd0cc6763ad513f6309711402f8e071c5969dda5f1bd9d825fed` |
-| deficit | `liquidationCall` → `DeficitCreated` | 11482784 | `0x74131331f216f32a6f5dd7ae69cc6d0677269da6c4b5a1791cc1de5dcc5d2c56` |
+| **vault.deposit** | main deposits 2,000 USDC through the vault → **receipt #2** (principal 2,000,000,000, depositBlock 11490643) | 11490643 | **`0xa5591a36eb57b912d880cfb6ffef97bd95cc892a2cdf412365b72e73e16f8451`** |
+| **deficit** | `liquidationCall` → **`DeficitCreated`** (the loop first reset collSource to $2000, the fresh borrower borrowed 1,400 USDC, then the price was crashed to $0.01 and liquidated) | **11490651** | **`0x192ba6f6a6cb2aefa3d710b2d7e3eb5ff76f7bc973f1a819c4c57dadb2b45b39`** |
+| **surrender** | vault.surrender(receipt #2) → **`PositionSurrendered`** (burns the receipt) | **11490697** | **`0xb2b5c911050548c25356a66912699457ce9ea3ee4707ccd7de550bdda2c5a564`** |
 
-Direct links:
-- supply — https://sepolia.etherscan.io/tx/0x1cc044ebdeb6c0e001bcd5f7c49d430b941c6f61d2aca4fd651e92eab8be791e
-- borrow — https://sepolia.etherscan.io/tx/0xa085447f7498b90609833bfa684a3fb29f657ce5816495ac92ce43748f9c324a
-- crash — https://sepolia.etherscan.io/tx/0xaadaaab46a5abd0cc6763ad513f6309711402f8e071c5969dda5f1bd9d825fed
-- deficit — https://sepolia.etherscan.io/tx/0x74131331f216f32a6f5dd7ae69cc6d0677269da6c4b5a1791cc1de5dcc5d2c56
+The two Sepolia transactions that feed the Attestcoin proof path are the **deficit** and
+**surrender** txs (both proven to CC3 below). The intermediate scenario txs (price reset,
+borrow, crash, collateral mint) are created by `scripts/full-live-loop.ts` but are not part of
+any proof and their hashes are not recorded here.
 
 ### DeficitCreated decode (from the deficit tx receipt)
 
@@ -79,63 +81,77 @@ Direct links:
 
 | Field | Value |
 |---|---|
-| user | `0x70A93B8a30BF898A43B2042614cC02A341c24A39` (borrower) |
+| user | `0xFBD11FC53c92854c1770acC60af7a71caf56174f` (borrower — structurally barred from claiming) |
 | debtAsset | `0x98Fcde5E98980Fdf3877E699a12925e7f14B9032` (USDC) |
-| amountCreated | **1399990503** (1399.990503 USDC, 6 dec) |
+| amountCreated | **1399990492** (1399.990492 USDC, 6 dec) |
+| block / txIndex | 11490651 / 105 |
 
-Cross-check: `pool.getReserveDeficit(USDC)` = `1399990503`.
+### PositionSurrendered decode (from the surrender tx receipt)
+
+`PositionSurrendered(bytes32 indexed nullifier, bytes32 indexed policyId, uint64 deficitBlock, uint64 deficitTxIndex, address indexed owner, uint256 principal, uint64 eligibleBlock, address payoutAddr)`
+
+| Field | Value |
+|---|---|
+| nullifier | `0x8c30f2f7f2061c70d830939f11c1f9d86394945f8e6d7c9450cd074d2896c751` |
+| policyId | `0x0c17351ae434bec228764cc5f7dd0da11a3f1d67234cc09d280969d9b0a2cdd6` (== Backstop market) |
+| deficitBlock / deficitTxIndex | 11490651 / 105 (binds to the exact verified deficit) |
+| owner | `0x4039F90e1B7E5C1CBCb00D33B33FbabeF9ce0Fac` (receipt holder) |
+| principal | 2000000000 (2,000 USDC surrendered) |
+| eligibleBlock | 11490643 (= depositBlock + 0 delay) < deficitBlock ✓ snapshot sound |
+| payoutAddr | `0x4039F90e1B7E5C1CBCb00D33B33FbabeF9ce0Fac` (CC3 payout recipient) |
 
 ---
 
 ## CC3 testnet (chainId 102031) — Backstop coverage & payout
 
 RPC: `https://rpc.cc3-testnet.creditcoin.network`
-Backstop deployed by [`scripts/deploy.ts`](scripts/deploy.ts); loop run by
-[`scripts/full-live-loop.ts`](scripts/full-live-loop.ts).
+Backstop + vault deployed by `scripts/deploy-vault.ts` + `scripts/deploy.ts`; loop run by
+`scripts/full-live-loop.ts`.
 
 ### Addresses
 
 | Contract | Address | Notes |
 |---|---|---|
-| Backstop | `0xAA4Fb7251dc2661297C6943A2C5035E1a966B3FA` | coverage + payout |
-| MockUSD (bUSD, 6 dec) | `0x2cBE14390B64b08203F113ddbf8261BaAD9E38F1` | the pool token |
+| **Backstop** (new) | `0x651A1b0Bf11d2A916922e27b86FB34590e7BE1aB` | coverage + payout |
+| MockUSD (bUSD, 6 dec) | `0xCa395878F58ef61Db5851EF7748F2D39091Aaaf1` | the pool token |
 | EvmV1Decoder (pre-deployed) | `0x731c345d79Fb8BbDC541f9DF3b6317585F849F9f` | linked library |
 | Attestcoin verifier precompile | `0x0000000000000000000000000000000000000FD2` | BlockProver |
 | ChainInfo precompile | `0x0000000000000000000000000000000000000FD3` | attested-height info |
 
 ### Transactions (all status success)
 
-Explorer: `https://creditcoin-testnet.blockscout.com/tx/<hash>` — the CC3 testnet block
-explorer (Blockscout). If a link 404s, use the CC3-testnet explorer linked from the Creditcoin
-docs; the tx hashes below are canonical regardless of explorer.
+Explorer: `https://creditcoin-testnet.blockscout.com/tx/<hash>` (CC3 testnet Blockscout; if a
+link 404s, use the CC3-testnet explorer from the Creditcoin docs — the hashes are canonical).
 
-| Step | Detail | Block | Tx hash |
-|---|---|---|---|
-| submitDeficitProof | proof of the Sepolia deficit tx → coverage event created | 5304674 | `0xaf98fdea9534f460ae5861348b499f7519f99d1e9e6355977ec0b99d0c7bbc9f` |
-| claim | depositor proves supply (proof of the Sepolia supply tx) | 5304675 | `0xcb46563b95b718b51af4f1dda562cbde5d612e1d79481dba6adee6f2c1bb467c` |
-| finalizeEvent | pro-rata payout to depositor | 5304706 | `0x2c43a99ad39087b489706784d57b6613e4aecc9a61c0ab93a491a6b52818fe4e` |
+| Step | Detail | Tx hash |
+|---|---|---|
+| **submitDeficitProof** | proof of the Sepolia **deficit** tx → event #0 (covered 1,399,990,492) | **`0x96e96fab403503c6aecb196459f3ebef4dd2667918b6567464f70e566308e224`** |
+| **claimSurrender** | proof of the Sepolia **surrender** tx → W = 2,000,000,000 | **`0xbd4389be2719ede95a3c3bb871e3d1df01079e9a5b5ce2c8d553bd8872c9c1a2`** |
+| **finalizeEvent** | pro-rata payout to payoutAddr | **`0x4c16fc30a5799f727240e6185ccf8b34b61e9635452feafd2a18e324d1a310ed`** |
 
-Direct links:
-- submitDeficitProof — https://creditcoin-testnet.blockscout.com/tx/0xaf98fdea9534f460ae5861348b499f7519f99d1e9e6355977ec0b99d0c7bbc9f
-- claim — https://creditcoin-testnet.blockscout.com/tx/0xcb46563b95b718b51af4f1dda562cbde5d612e1d79481dba6adee6f2c1bb467c
-- finalizeEvent — https://creditcoin-testnet.blockscout.com/tx/0x2c43a99ad39087b489706784d57b6613e4aecc9a61c0ab93a491a6b52818fe4e
+The underwrite (`setClaimWindowBlocks(90)` + 5,000 bUSD capacity) is also part of the run but
+its hash is not part of any proof and is not recorded here.
 
 ### coverageEvent(0) — final on-chain state
 
 | Field | Value |
 |---|---|
-| chainKey | 1 (Ethereum Sepolia) |
-| height | 11482784 |
-| txIndex | 112 |
+| chainKey / height / txIndex | 1 / 11490651 / 105 |
 | debtAsset | USDC `0x98Fcde5E98980Fdf3877E699a12925e7f14B9032` |
-| deficitUser | `0x70A93B8a30BF898A43B2042614cC02A341c24A39` (borrower) |
-| amountCreated | 1399990503 |
-| coveredAmount | 1399990503 |
-| claimedAmount | 1399990503 |
-| totalProvenSupply | 1000000000000 (1,000,000 bUSD, 6 dec) |
+| deficitUser | `0xFBD11FC53c92854c1770acC60af7a71caf56174f` (borrower) |
+| amountCreated / coveredAmount / claimedAmount | 1399990492 / 1399990492 / 1399990492 |
+| totalSurrendered | 2000000000 (2,000 bUSD — the surrendered principal, W) |
 | finalized | true |
+| market (after) | capacity 5,000,000,000 · committed 0 · losses 1,399,990,492 · reserve 0 |
+| totalReserve / totalPrincipal | 0 / 5,000,000,000 |
 
 ### Payout
 
-Depositor bUSD balance: `5000000000` → **`6399990503`** — a payout of **+1399990503**
-(6 dec), exactly the full DeficitCreated amount from Sepolia.
+Depositor bUSD balance: `5000000000` → **`6399990492`** — a payout of **+1399990492** (6 dec),
+exactly the full `DeficitCreated` amount from Sepolia.
+
+Note on pro-rata math: the single claimant surrendered W = 2,000 USDC against covered C =
+1,399.99. Since W > C, the payout is `mulDiv(C, W, W) = C` (capped at the covered amount) — the
+claimant received the FULL coverage, not the full surrendered principal. This is the honest
+insurance outcome (see disclosure 4 in README: Backstop insures the proven deficit occurrence,
+not the depositor's whole position).

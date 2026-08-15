@@ -9,8 +9,8 @@ export const cfg = {
   poolToken: import.meta.env.VITE_POOL_TOKEN ?? "",
   // Ethereum Sepolia (Aave market side)
   sepoliaRpc: import.meta.env.VITE_SEPOLIA_RPC ?? "https://ethereum-sepolia-rpc.publicnode.com",
-  sourcePool: import.meta.env.VITE_SOURCE_POOL ?? "0x6Ae43d3271ff6888e7Fc43Fd7321a503ff738951",
-  debtAsset: import.meta.env.VITE_DEBT_ASSET ?? "0x94a9d9ac8a22534e3faca9f4e7f2e2cf85d5e4c8",
+  sourcePool: import.meta.env.VITE_SOURCE_POOL ?? "0x5AD28d41589Eb7843D738Ef3b1c52A701F7A63C0",
+  debtAsset: import.meta.env.VITE_DEBT_ASSET ?? "0x98Fcde5E98980Fdf3877E699a12925e7f14B9032",
   // When 1, the UI enables the wallet-driven live flow (submit proof / claim).
   enableLive: import.meta.env.VITE_ENABLE_LIVE === "1",
 };

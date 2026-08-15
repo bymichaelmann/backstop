@@ -14,6 +14,8 @@ import {
 import {
   Backstop,
   Backstop__factory,
+  InsuredVault,
+  InsuredVault__factory,
   MockUSD,
   MockUSD__factory,
 } from "../typechain-types";
@@ -24,10 +26,12 @@ import {
   decodeDeficitCreated,
   decodeEvmTransaction,
   decodeLiquidationCall,
+  decodePositionSurrendered,
   decodeSupply,
   getLogsByEventSignature,
   DEFICIT_CREATED_SIG,
   LIQUIDATION_CALL_SIG,
+  POSITION_SURRENDERED_SIG,
   SUPPLY_SIG,
   DecodedEvmTransaction,
 } from "./evm-v1";
@@ -179,6 +183,8 @@ export class BackstopClient {
       registered: m.registered,
       chainKey: m.chainKey,
       sourcePool: m.sourcePool,
+      vault: m.vault,
+      policyId: m.policyId,
       capacity: m.capacity,
       committed: m.committed,
       losses: m.losses,
@@ -197,7 +203,7 @@ export class BackstopClient {
       amountCreated: ev.amountCreated,
       coveredAmount: ev.coveredAmount,
       claimedAmount: ev.claimedAmount,
-      totalProvenSupply: ev.totalProvenSupply,
+      totalSurrendered: ev.totalSurrendered,
       expiryBlock: ev.expiryBlock,
       finalized: ev.finalized,
     };
@@ -205,10 +211,6 @@ export class BackstopClient {
 
   async eventCount(): Promise<number> {
     return Number(await this.backstop().eventCount());
-  }
-
-  async claimableSupply(eventId: number, claimant: string): Promise<bigint> {
-    return this.backstop().claimantSupplyOf(eventId, claimant);
   }
 
   // ====================================================================== state-changing (live only)
@@ -242,13 +244,17 @@ export class BackstopClient {
     return tx.hash;
   }
 
-  /** Register a claimant's proof-of-supply for a coverage event. */
-  async claim(eventId: number, proof: AttestcoinProof, gasLimit?: bigint): Promise<string> {
+  /**
+   * Register a surrendered receipt against a coverage event (second Attestcoin proof — the
+   * proof of the `PositionSurrendered` tx on the source chain). Anyone may relay this; funds
+   * always go to the owner-chosen `payoutAddr` embedded in the vault log.
+   */
+  async claimSurrender(eventId: number, proof: AttestcoinProof, gasLimit?: bigint): Promise<string> {
     const signer = this.requireLive();
     const contract = this.backstop();
     const tx = await contract
       .connect(signer)
-      .claim(
+      .claimSurrender(
         eventId,
         proof.chainKey,
         proof.headerNumber,
@@ -260,6 +266,15 @@ export class BackstopClient {
         gasLimit ? { gasLimit } : {},
       );
     return tx.hash;
+  }
+
+  /** Find and decode a PositionSurrendered log in a proof (if the emitter is the vault). */
+  findPositionSurrendered(proof: AttestcoinProof): ReturnType<typeof decodePositionSurrendered> | undefined {
+    const decoded = decodeEvmTransaction(proof.txBytes);
+    if (decoded.receipt.receiptStatus !== 1) return undefined;
+    const logs = getLogsByEventSignature(decoded.receipt, POSITION_SURRENDERED_SIG);
+    if (logs.length === 0) return undefined;
+    return decodePositionSurrendered(logs[0]);
   }
 
   /** Trigger the pro-rata distribution after the claim window. */
@@ -292,5 +307,71 @@ export class BackstopClient {
   }
 }
 
+/**
+ * VaultClient — thin typed client for the InsuredVault on the SOURCE chain (Sepolia).
+ * deposit/withdraw/surrender are real state-changing calls and need a funded Sepolia signer
+ * (the funded test wallet is funded on both chains; see .env.example).
+ */
+export class VaultClient {
+  readonly provider: JsonRpcProvider;
+  readonly vaultAddress: string;
+  readonly signer?: Wallet;
+
+  constructor(provider: JsonRpcProvider, vaultAddress: string, privateKey?: string) {
+    this.provider = provider;
+    this.vaultAddress = vaultAddress;
+    if (privateKey) this.signer = new Wallet(privateKey, provider);
+  }
+
+  vault(): InsuredVault {
+    return InsuredVault__factory.connect(this.vaultAddress, this.signer ?? this.provider);
+  }
+
+  /** Deposit `amount` (6-dec asset units) through the vault → minted receipt id. */
+  async deposit(amount: bigint): Promise<{ receiptId: number; txHash: string }> {
+    if (!this.signer) throw new Error("VaultClient: no Sepolia signer");
+    const tx = await this.vault().connect(this.signer).deposit(amount);
+    const rc = await tx.wait();
+    if (!rc) throw new Error("VaultClient: deposit failed");
+    const ev = rc.logs.find((l: any) => l.fragment?.name === "PositionOpened") as any;
+    const receiptId = ev ? Number(ev.args[0]) : Number(await this.vault().nextReceiptId()) - 1;
+    return { receiptId, txHash: tx.hash };
+  }
+
+  /** Withdraw the principal of a live receipt (consumes it; the position is no longer claimable). */
+  async withdraw(receiptId: number): Promise<string> {
+    if (!this.signer) throw new Error("VaultClient: no Sepolia signer");
+    const tx = await this.vault().connect(this.signer).withdraw(receiptId);
+    await tx.wait();
+    return tx.hash;
+  }
+
+  /**
+   * BURN a live receipt and emit PositionSurrendered — the claim capability Backstop pays
+   * against. `deficitBlock`/`deficitTxIndex` must name the exact deficit (the client resolves
+   * them from the verified DeficitCreated event). `payoutAddr` is the CC3 address that will
+   * receive the payout and is fixed at surrender (anti-front-run).
+   */
+  async surrender(
+    receiptId: number,
+    deficitBlock: number,
+    deficitTxIndex: number,
+    payoutAddr: string,
+  ): Promise<string> {
+    if (!this.signer) throw new Error("VaultClient: no Sepolia signer");
+    const tx = await this.vault()
+      .connect(this.signer)
+      .surrender(receiptId, deficitBlock, deficitTxIndex, payoutAddr);
+    await tx.wait();
+    return tx.hash;
+  }
+
+  async receipt(receiptId: number) {
+    return this.vault().receipts(receiptId);
+  }
+}
+
 export { VERIFIER_ADDRESS, CHAIN_INFO_ADDRESS, DECODER_ADDRESS };
 export { hexlify };
+
+export type { InsuredVault };

@@ -12,11 +12,11 @@ see [`../RUN-LOG.md`](../RUN-LOG.md).
 | Asset | Where |
 |---|---|
 | CC3 testnet CTC | Creditcoin CC3 testnet faucet (join the Discord / faucet listed on the CC3 docs), sent to the deployer key |
-| Sepolia ETH | Sepolia faucet (e.g. Alchemy / Infura / public faucets) for the aave scenario key |
+| Sepolia ETH | Sepolia faucet (e.g. Alchemy / Infura / public faucets) for the vault + scenario key |
 | Mock USDC / collateral | the market-deploy script mints its own mock tokens — no faucet needed |
 
-Requirements: Node ≥ 20, npm ≥ 10, git, and **Foundry** (`foundryup`) for the Aave market
-deploy script.
+Requirements: Node ≥ 20, npm ≥ 10, git. (Foundry is only needed if you re-deploy the Aave
+market — the reference market is already live on Sepolia, see step 2.)
 
 ## 1. Clone + install + verify the deterministic baseline
 
@@ -36,64 +36,42 @@ Minimum `.env` for the live steps below (see `.env.example` for the full set):
 ```bash
 ENABLE_LIVE=1
 SEPOLIA_RPC=https://ethereum-sepolia-rpc.publicnode.com
-SEPOLIA_PRIVATE_KEY=0x…      # Sepolia key, funded with test ETH (the aave scenario)
+SEPOLIA_PRIVATE_KEY=0x…      # Sepolia key, funded with test ETH (vault + scenario)
 CC3_RPC=https://rpc.cc3-testnet.creditcoin.network
 PRIVATE_KEY=0x…              # CC3 key, funded with testnet CTC (Backstop deploy + loop)
 ```
 
-## 2. Deploy the Aave v3.3.0 market on Sepolia
+## 2. The Aave v3.3.0 market on Sepolia (reference market — reuse it)
 
 The market is the real `aave-dao/aave-v3-origin` codebase (submodule, pinned to **v3.3.0** — the
-first tag containing `DeficitCreated`). It is deployed by our own Foundry script, kept in this
-repo at `deploy/aave-market/DeployBackstopMarket.s.sol`. It deploys the core market (batched
-orchestration) + two mock ERC20s (USDC 6-dec, MCOL 18-dec) + two settable price sources, then
-lists and configures the two reserves.
+first tag containing `DeficitCreated`), deployed once by our Foundry script
+(`deploy/aave-market/DeployBackstopMarket.s.sol`) and **already live**:
 
-Run it exactly as documented in [`../deploy/aave-market/README.md`](../deploy/aave-market/README.md):
+| Contract | Address |
+|---|---|
+| Pool (emits `DeficitCreated`) | `0x5AD28d41589Eb7843D738Ef3b1c52A701F7A63C0` |
+| Mock USDC (6 dec, debt asset) | `0x98Fcde5E98980Fdf3877E699a12925e7f14B9032` |
+| Mock MCOL (18 dec, collateral) | `0x684D65cEad1b7EB5D64646D7a3133B4Ca4024274` |
+| collSource (settable aggregator) | `0x53012C09F7b5f820FDb8fCa036492a8aaaAA4Bd0` |
+| ProtocolDataProvider | `0xeA02654105EdE342bbBd8ED93E02CdB9022Edb08` |
 
-```bash
-export SEPOLIA_RPC=https://ethereum-sepolia-rpc.publicnode.com
-export KEY=0x…                                   # funded Sepolia deployer key (never commit)
+Set these in `.env` (`AAVE_POOL`, `MOCK_USDC`, `MOCK_COLLATERAL`, `MOCK_COLLATERAL_SOURCE`,
+`SOURCE_POOL=$AAVE_POOL`, `DEBT_ASSET=$MOCK_USDC`). To deploy a fresh market instead, follow
+[`../deploy/aave-market/README.md`](../deploy/aave-market/README.md) (needs Foundry).
 
-cp deploy/aave-market/DeployBackstopMarket.s.sol aave-v3-origin/scripts/
-cd aave-v3-origin
-forge build
-forge script scripts/DeployBackstopMarket.s.sol:DeployBackstopMarket \
-  --rpc-url "$SEPOLIA_RPC" --private-key "$KEY" --broadcast --slow --skip-simulation
-cd ..
-```
+> **Note for re-runs:** the collSource aggregator is global and the reference run left it crashed
+> at $0.01. `scripts/full-live-loop.ts` resets it to $2000 before borrowing and crashes it again
+> after — no manual step needed.
 
-Record the printed addresses in `.env` (`AAVE_POOL`, `AAVE_ORACLE`, `MOCK_USDC`,
-`MOCK_COLLATERAL`, `MOCK_COLLATERAL_SOURCE`, …) and set `SOURCE_POOL=$AAVE_POOL`,
-`DEBT_ASSET=$MOCK_USDC`.
-
-## 3. Run the bad-debt scenario → real `DeficitCreated`
-
-The three scripts under `scripts/aave/scenario/` drive a two-account bad-debt scenario against
-the market from step 2. All addresses + RPC come from env vars (defaults = the reference-run
-values); no keys are hardcoded.
+## 3. Deploy the InsuredVault on Sepolia (custody + receipts)
 
 ```bash
-# main wallet key: env, or a file path (both overridable) — see the script headers.
-export SEPOLIA_PRIVATE_KEY=0x…
-
-# the borrower is a FRESH throwaway account:
-cast wallet new                                  # note the address + key
-export BORROWER_ADDRESS=0x…                      # the printed address
-export BORROWER_KEY=0x…                           # the printed key (env only, never committed)
-
-./scripts/aave/scenario/01-supply.sh             # main supplies 1M USDC; funds+seeds borrower
-./scripts/aave/scenario/02-borrow.sh             # borrower supplies MCOL, borrows 1,400 USDC
-./scripts/aave/scenario/03-crash-liquidate.sh    # crash MCOL, liquidate → DeficitCreated
+ENABLE_LIVE=1 npx hardhat run scripts/deploy-vault.ts --network sepolia
 ```
 
-Stage 1 supply tx → `SUPPLY_TX_HASH`; stage 3 liquidation tx (the `DeficitCreated` tx) →
-`DEFICIT_TX_HASH`. Put both in `.env` — the CC3 loop reads them.
-
-```bash
-SUPPLY_TX_HASH=0x…
-DEFICIT_TX_HASH=0x…
-```
+Fetches the aToken via `ProtocolDataProvider.getReserveTokensAddresses(asset)`, computes the
+canonical `policyId = keccak256(abi.encode(chainKey, sourcePool, debtAsset))`, deploys the
+immutable vault, and prints `VAULT_ADDRESS` — paste it into `.env`.
 
 ## 4. Deploy Backstop on CC3
 
@@ -103,33 +81,49 @@ ENABLE_LIVE=1 npx hardhat run scripts/deploy.ts --network cc3
 
 Prints an env block (`BACKSTOP_ADDRESS`, `POOL_TOKEN`, …) — paste it into `.env`. It reuses the
 pre-deployed `EvmV1Decoder` at `0x731c…F9f` by default (`DEPLOY_DECODER=1` to deploy a fresh
-one) and registers the market for `DEBT_ASSET` on `chainKey` 1.
+one) and registers the market for `DEBT_ASSET` with the vault + policyId on `chainKey` 1.
 
-## 5. Run the full live loop (underwrite → submit → claim → finalize)
+## 5. Run the full live loop (deposit → deficit → surrender → claim → finalize)
 
 ```bash
-ENABLE_LIVE=1 npx hardhat run scripts/full-live-loop.ts --network cc3
+ENABLE_LIVE=1 npx hardhat run scripts/full-live-loop.ts
 ```
 
-Reads `DEFICIT_TX_HASH` + `SUPPLY_TX_HASH` from env and runs the whole coverage loop against the
-real proofs served by the CC3 prover:
+`scripts/full-live-loop.ts` drives the ENTIRE Approach-I loop in one process — it creates its
+own fresh borrower and its own fresh deficit, so no manual scenario steps are needed:
 
-1. underwrite coverage (mint + approve + `underwrite`) and shrink the claim window,
-2. wait until the Sepolia deficit block is attested, fetch its proof, `submitDeficitProof` →
-   coverage event created,
-3. wait until the Sepolia supply block is attested, fetch its proof, `claim` → supply registered,
-4. after the claim window, `finalizeEvent(eventId)` → pro-rata payout to the depositor.
+1. **vault.deposit** (Sepolia) — the depositor supplies the insured asset through the vault →
+   non-transferable receipt,
+2. **create the deficit** (Sepolia) — fresh borrower supplies MCOL (price reset to $2000),
+   borrows 1,400 USDC, then the price is crashed and the position liquidated →
+   real `DeficitCreated`,
+3. **underwrite** (CC3) — mint + approve + `underwrite` + shrink the claim window,
+4. **submitDeficitProof** (CC3) — wait for attestation, fetch the REAL deficit proof, submit →
+   coverage event; the eventId is resolved from the `DeficitProven` log,
+5. **vault.surrender** (Sepolia) — burn the receipt, naming the exact
+   `deficitBlock`/`deficitTxIndex`, `payoutAddr` = the CC3 depositor address,
+6. **claimSurrender** (CC3) — wait for attestation, fetch the REAL surrender proof, submit →
+   surrender registered (W = surrendered principal),
+7. **finalizeEvent** (CC3) — after the window, distribute; the depositor is paid on
+   `payoutAddr`.
 
-Every proof is a genuine Attestcoin inclusion proof verified by the on-chain precompile; nothing
+Both proofs are genuine Attestcoin inclusion proofs verified by the on-chain precompile; nothing
 in the proof path is mocked. The reference run's tx hashes and the resulting `coverageEvent(0)`
 state + payout are in [`../RUN-LOG.md`](../RUN-LOG.md).
+
+### Manual stage-by-stage alternative
+
+For a step-by-step repro of just the deficit leg, the old scenario scripts still exist under
+`scripts/aave/scenario/` (`01-supply.sh` now deposits through the vault; `02-borrow.sh`;
+`03-crash-liquidate.sh`) and `scripts/demo.ts` replays a surrender against an existing
+`DEFICIT_TX_HASH` + `VAULT_RECEIPT_ID`.
 
 ## 6. Frontend
 
 ```bash
 cd web
 cp .env.example web/.env.local
-# fill VITE_BACKSTOP_ADDRESS / VITE_POOL_TOKEN
+# fill VITE_BACKSTOP_ADDRESS / VITE_POOL_TOKEN / VITE_SOURCE_POOL / VITE_DEBT_ASSET
 npm install && npm run dev
 ```
 
@@ -139,5 +133,6 @@ proof (the fixture) and its decode.
 
 ## 7. CI
 
-`npm ci && npx hardhat compile && npx hardhat test` runs in CI on every push — deterministic,
-no keys. The live steps are gated (`workflow_dispatch` + `LIVE_RPC` secret) and never fail CI.
+`npm ci && npx hardhat compile && npx hardhat test && npx tsc --noEmit` runs in CI on every
+push — deterministic, no keys. The live steps are gated (`workflow_dispatch` + `LIVE_RPC`
+secret) and never fail CI.

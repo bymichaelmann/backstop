@@ -6,19 +6,23 @@
  * `docs/testnet-deployment.md`.
  */
 import * as dotenv from "dotenv";
-import { getAddress } from "ethers";
+import { getAddress, keccak256, AbiCoder } from "ethers";
 
 dotenv.config();
+
+const abi = AbiCoder.defaultAbiCoder();
 
 export const CHAIN_KEY_ETHEREUM_SEPOLIA = 1;
 
 export const VERIFIER_ADDRESS = "0x0000000000000000000000000000000000000FD2";
 export const CHAIN_INFO_ADDRESS = "0x0000000000000000000000000000000000000FD3";
 export const DECODER_ADDRESS = "0x731c345d79Fb8BbDC541f9DF3b6317585F849F9f";
-/** The real Aave V3 Sepolia pool (verified in the spike). */
-export const AAVE_V3_SEPOLIA_POOL = getAddress("0x6Ae43d3271ff6888e7Fc43Fd7321a503ff738951");
-/** Real Sepolia USDC — the debt asset of the spike liquidation fixture. */
-export const SEPOLIA_USDC = getAddress("0x94a9d9ac8a22534e3faca9f4e7f2e2cf85d5e4c8");
+/** The PROJECT-DEPLOYED Aave V3 Sepolia pool (verified in the live run — see RUN-LOG.md). */
+export const AAVE_V3_SEPOLIA_POOL = getAddress("0x5AD28d41589Eb7843D738Ef3b1c52A701F7A63C0");
+/** Mock USDC (6 dec) — the debt asset of the project market. */
+export const SEPOLIA_USDC = getAddress("0x98Fcde5E98980Fdf3877E699a12925e7f14B9032");
+/** ProtocolDataProvider (used by the vault deploy to fetch the aToken). */
+export const PROTOCOL_DATA_PROVIDER = getAddress("0xeA02654105EdE342bbBd8ED93E02CdB9022Edb08");
 /** The real Sepolia liquidation tx proven by the spike (fixture + docs). */
 export const REAL_LIQUIDATION_TX =
   "0xf62ad3115eb3dd89e28813ac59a9d1cc850048a9c064e79b2d6ae8f83eae10cb";
@@ -42,12 +46,27 @@ export interface BackstopConfig {
   backstopAddress: string;
   /** Pool token address on CC3. */
   poolToken: string;
+  /** Deployed InsuredVault address on Sepolia (set after `npm run deploy:vault`). */
+  vaultAddress: string;
   /** Signer private key — never required for read-only/eth_call flows. */
   privateKey?: string;
   /** Set to "1" to allow state-changing / live flows. */
   enableLive: boolean;
-  /** Blocks per year used for premium math (12s blocks). */
-  blocksPerYear: number;
+}
+
+/**
+ * The canonical policyId binding the InsuredVault to the Backstop market:
+ * keccak256(abi.encode(chainKey, sourcePool, debtAsset)) — NO vault address inside, which
+ * avoids the deploy circular dependency (the vault needs policyId at construction). The
+ * identical value is passed to the InsuredVault constructor and to registerMarket.
+ */
+export function computePolicyId(chainKey: number, sourcePool: string, debtAsset: string): string {
+  return keccak256(
+    abi.encode(
+      ["uint64", "address", "address"],
+      [BigInt(chainKey), getAddress(sourcePool), getAddress(debtAsset)],
+    ),
+  );
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackstopConfig {
@@ -61,8 +80,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackstopConfig
     debtAsset: env.DEBT_ASSET ? getAddress(env.DEBT_ASSET) : SEPOLIA_USDC,
     backstopAddress: env.BACKSTOP_ADDRESS ?? "",
     poolToken: env.POOL_TOKEN ?? "",
+    vaultAddress: env.VAULT_ADDRESS ?? "",
     privateKey: env.PRIVATE_KEY || undefined,
     enableLive: env.ENABLE_LIVE === "1",
-    blocksPerYear: Number(env.BLOCKS_PER_YEAR ?? 2_102_400),
   };
 }

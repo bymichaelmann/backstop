@@ -7,6 +7,7 @@ cache/
 coverage/
 coverage.json
 dist/
+build/
 typechain-types/
 
 # Secrets & local env

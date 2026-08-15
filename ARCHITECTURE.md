@@ -19,12 +19,13 @@ decodes from the receipt — no oracle, no committee, no vote.
 
 | Component | Where | Role |
 |---|---|---|
-| `Backstop` | CC3 | Underwriter pool, deficit proof ingestion, claims, distribution |
+| `Backstop` | CC3 | Underwriter pool, deficit proof ingestion, surrender claims, distribution |
+| `InsuredVault` | Sepolia | Custody + non-transferable receipts; burns on surrender (immutable) |
 | `INativeQueryVerifier` | CC3 precompile `0x…0FD2` | Verifies tx inclusion (Keccak Merkle + continuity chain) |
 | `ChainInfo` precompile `0x…0FD3` | CC3 | Attestation bounds, supported chains |
 | `EvmV1Decoder` | linked library (CC3: `0x731c…F9f`) | Decodes the EvmV1-encoded receipt |
 | Aave v3 pool | Sepolia | Emits `DeficitCreated` / `Supply` / `LiquidationCall` |
-| `BackstopClient` (`src/`) | off-chain | Proof builder + chain-info + contract glue |
+| `BackstopClient` + `VaultClient` (`src/`) | off-chain | Proof builder + chain-info + contract glue |
 
 ## 2. The payout path
 
@@ -35,91 +36,165 @@ DeficitCreated(tx) on Sepolia
 submitDeficitProof(chainKey, height, txBytes, merkleProof, continuityProof)
    │
    ├─ 1. verifyAndEmit() on the 0xFD2 precompile   (reverts on bad proof)
-   ├─ 2. calculateTxIndex(merkleProof)             (replay key, LSB-first)
-   ├─ 3. decodeReceiptFields(txBytes)              (linked EvmV1Decoder)
+   ├─ 2. calculateTxIndex(merkleProof)             (tx position; stored on the event)
+   ├─ 3. replay key: keccak256(abi.encode(chainKey, keccak256(txBytes)))  (tx-intrinsic)
+   ├─ 4. decodeReceiptFields(txBytes)              (linked EvmV1Decoder)
    │        require receiptStatus == 1
-   ├─ 4. getLogsByEventSignature(DeficitCreated)
+   ├─ 5. getLogsByEventSignature(DeficitCreated)
    │        require emitter == registered source pool
    │        user = topics[1], debtAsset = topics[2], amount = data
-   ├─ 5. coveredAmount = min(amountCreated, availableCoverage)
-   │        availableCoverage = min(capacity − committed, balance − reserve)
-   └─ 6. push CoverageEvent; committed += covered; reserve += covered
+   ├─ 6. coveredAmount = min(amountCreated, availableCoverage)
+   │        availableCoverage = min(capacity − committed, balance − totalReserve)
+   │        (M8: computed once per event)
+   └─ 7. push CoverageEvent; committed += covered; reserve += covered; totalReserve += covered
             emit DeficitProven(...)
 ```
 
-The payout is **committed atomically with the proof**. Underwriters' capacity is now exposed and
-cannot be withdrawn until the event resolves.
+The coverage is **committed atomically with the proof**. Underwriters' capacity is now exposed
+and cannot be withdrawn until the event resolves.
 
-## 3. Claims: proof-of-supply, pro-rata, frozen denominator
+## 3. The claim model: Attested Surrender Receipts (Approach I)
 
-Live aToken balances are not readable cross-chain, so "who was a depositor at the snapshot
-block" is answered the only way that is provable end-to-end: each depositor proves their own
-`Supply` event from the Aave pool:
+### Why not proof-of-Supply (the red team found C1)
+
+The Attestcoin precompile proves **transaction inclusion**, not account state. Proving a past
+`Supply` event proves a *flow*, not a *balance at the deficit block* — exploitable by:
+
+- **(a) exited depositors** — supplied then withdrew; the old Supply proof is still valid;
+- **(b) flash-supply** — atomically supply + claim + withdraw;
+- **(c) recycled loops** — the same capital re-supplied many times to inflate proven supply.
+
+A storage-proof snapshot of aToken balances is impossible on this stack, so Approach I makes
+eligibility a **one-time consumable capability that immutable source-chain code destroys
+atomically**:
+
+### The vault
+
+Depositors deposit the insured asset through the immutable `InsuredVault` (Sepolia), which
+supplies to Aave and mints a **non-transferable receipt**:
 
 ```solidity
-event Supply(
-  address indexed reserve,      // topics[1] — the insured asset
-  address user,                 // data      — the actor (may differ)
-  address indexed onBehalfOf,   // topics[2] — the beneficiary — must equal the claimant
-  uint256 amount,               // data
-  uint16 indexed referralCode   // topics[3]
+struct Receipt { address owner; uint256 principal; uint256 aTokenAmount; uint64 depositBlock; ReceiptState state; }
+enum ReceiptState { NONE, ALIVE, WITHDRAWN, SURRENDERED }
+```
+
+- `deposit(amount)` → pulls the asset, supplies it to Aave (vault custodies the aTokens), mints a
+  receipt stamped with the vault's own `block.number`.
+- `withdraw(receiptId)` → returns the principal, **consumes** the receipt (`WITHDRAWN`).
+- `surrender(receiptId, deficitBlock, deficitTxIndex, payoutAddr)` → **burns** the receipt
+  (`SURRENDERED`, irreversible), locks the aTokens, and emits:
+
+```solidity
+event PositionSurrendered(
+  bytes32 indexed nullifier,      // keccak256(abi.encode(vault, receiptId))
+  bytes32 indexed policyId,       // must equal the Backstop market's policyId
+  uint64 deficitBlock,            // data
+  uint64 deficitTxIndex,          // data
+  address indexed owner,
+  uint256 principal,              // data
+  uint64 eligibleBlock,           // data — depositBlock + eligibilityDelayBlocks
+  address payoutAddr              // data — CC3 recipient, fixed at surrender
 );
 ```
 
-**Snapshot model** (deliberate): the snapshot block is the deficit transaction's block. A valid
-claim proof must show a `Supply` log with `onBehalfOf == msg.sender`, asset == the insured
-debt asset, emitted by the source pool, at a block height **strictly below** the deficit block.
+The vault is deliberately dumb: it never checks anything about the deficit. The only field
+Backstop trusts for snapshot soundness — `eligibleBlock` — is derived from the vault's own
+`block.number`, which cannot be forged.
 
-Two phases, so nobody can game the order:
+### The binding: `claimSurrender` (spec §3 — all seven checks load-bearing)
 
-1. **Window** (`claim()`): anyone proves their supply and registers it. Multiple supply events
-   accumulate per claimant. Replay-safe per (event, chain, height, txIndex, claimant).
-2. **Distribution** (`finalizeEvent()`): after the window, anyone can trigger it. Each registered
-   claimant receives `coveredAmount × supply_i / totalProvenSupply` — the denominator is frozen
-   at finalize, so the payout is exact pro-rata, order-independent, fully on-chain. The
-   unclaimed remainder is released back to the pool.
+```solidity
+claimSurrender(eventId, chainKey, blockHeight /* ⚠ the SURRENDER tx's block */, txBytes, proof…)
+```
 
-Self-dealing is closed structurally: the borrower who caused the deficit (`DeficitCreated.user`)
-is barred from claiming, and the claim path requires a pre-deficit `Supply` proof anyway.
+1. **(1) emitter** — `PositionSurrendered` must come from the registered `market.vault`.
+2. **(2) policyId** — the surrender's policyId must equal the market's (epoch roll belt-and-suspenders).
+3. **(3)+(4) deficit identity** — `deficitBlock == ev.height && deficitTxIndex == ev.txIndex`:
+   the surrender names exactly the one verified deficit. `(chainKey, height, txIndex)` is
+   globally unique for a tx.
+4. **(5) snapshot soundness** — `eligibleBlock < ev.height`: the position existed strictly before
+   the deficit. A position opened at/after the deficit block cannot pass.
+5. **(6) self-dealing bar** — `owner != ev.deficitUser`.
+6. **(7) replay** — `processedSurrenders[nullifier]` (contract-level; combined with the vault's
+   burn, two independent layers).
+
+Anti-front-run: `payoutAddr` is fixed by the receipt owner inside `surrender()` and embedded in
+the vault log, so anyone may relay the proof; funds always go to `payoutAddr`.
+
+### Distribution: `finalizeEvent` (strict CEI)
+
+```solidity
+finalized = true; committed -= C; reserve -= C; totalReserve -= C;   // EFFECTS FIRST
+for each surrender: payout = (W <= C) ? principal : mulDiv(C, principal, W);
+```
+
+Math guarantees: if `W ≤ C`, Σ payout = W ≤ C; if `W > C`, Σ mulDiv(C, pᵢ, W) ≤ C (round-down).
+**Never pays more than C.** `finalized` is set before any transfer, so re-entrant finalize
+reverts (I4). The remainder `C − distributed` is released back to the pool.
 
 ## 4. Underwriter pool math
 
-- `underwrite(market, amount)` — deposit pool token; `principal += amount`, `capacity += amount`.
-- `setPremiumRate(market, rateBps)` — per-underwriter annual rate (≤ 10_000 bps). Premiums
-  accrue **linearly per block** at `principal × rateBps × dt / (BLOCKS_PER_YEAR × 10_000)`,
-  `BLOCKS_PER_YEAR = 2_102_400` (12 s blocks). No price feed anywhere.
-- `withdrawPremiums(market)` — take accrued premiums (claims have priority over the pool balance).
+- `underwrite(market, amount)` — deposit pool token; `principal += amount`, `totalPrincipal +=
+  amount`, `capacity += amount`.
+- v1 has **no premium engine** (C2 removed — see disclosures): underwriters provide capital
+  without earning on-chain yield in v1.
 - `withdrawUnderwriting(market, amount)` — withdraw unexposed principal only:
   `free = principal − principal × (losses + reserve) / capacity`, capped by available liquidity.
 
 Pool invariants:
 
-- `availableCoverage = min(capacity − committed, balance − reserve)` — the contract never commits
-  more than it can actually pay; claims are always payable while `balance ≥ reserve`.
-- `reserve = Σ over open events (coveredAmount − claimedAmount)` — recomputed on the fly for
-  withdrawals/sweeps.
-- When an event finalizes, `committed` and `reserve` shrink by the full `coveredAmount`;
-  the distributed portion is booked as permanent `losses`.
+- `availableCoverage = min(capacity − committed, balance − totalReserve)` — the contract never
+  commits more than it can actually pay.
+- `totalReserve` is a storage counter (I5): Σ coveredAmount over open events, incremented at
+  commit and decremented at finalize. No O(events) loop anywhere in the hot paths.
+- `sweep` of the pool token is bounded by `balance − totalPrincipal − totalReserve` (I3) — the
+  owner can never drain principal or open-event reserves. Non-pool tokens bypass the check.
 
 ## 5. Trust model
 
 | Question | Answer |
 |---|---|
 | Who can submit a deficit proof? | Anyone. Verifying is expensive in gas, so a relayer does it. |
-| Who can claim? | The depositor (`onBehalfOf`) proven by a Supply log before the deficit. |
-| What if the borrower was also a depositor? | Still barred — `deficitUser` can never claim. |
+| Who can claim? | The receipt owner, by surrendering their receipt (irreversible) and proving the surrender. |
+| What if the borrower was also a depositor? | Still barred — `deficitUser` can never be paid. |
 | What stops fake proofs? | The Attestcoin precompile (reverts on invalid Merkle/continuity). |
-| What stops double-spending the pool? | Replay protection + `committed` accounting + reserve checks. |
-| What stops a depositor over-claiming? | `onBehalfOf == claimant`, per-event replay keys, frozen pro-rata denominator. |
-| Who sets premiums/prices? | Underwriters set their own bps rate. There are no prices. |
+| What stops double-spending the pool? | Tx-intrinsic replay keys + nullifier replay + `committed` accounting + reserve checks. |
+| What stops post-deficit deposits claiming? | `eligibleBlock < ev.height` — stamped by the vault from its own block number. |
+| What stops front-running a surrender? | `payoutAddr` is fixed at surrender inside the vault log; relaying is harmless. |
+| Who sets premiums/prices? | No premiums and no prices in v1. |
 
-## 6. Security notes (documented limits)
+## 6. Security invariants (each has a deterministic test)
+
+1. **C1-exited closed** — withdraw consumes the receipt; a withdrawn receipt cannot be
+   surrendered (`state == ALIVE` required) → no `PositionSurrendered` → no payout.
+2. **C1-flash closed** — a payout requires a live receipt surrendered *and* the async CC3
+   pipeline (proof → window → finalize). A flash loan is atomic and cannot hold the forfeited
+   position across the async payout; payout ≤ principal and the position is forfeited → no profit.
+3. **C1-cycling closed** — one deposit = one receipt; surrender/withdraw consumes it. Re-surrender
+   reverts (`not alive`); re-submitting a surrender proof reverts (`already claimed`).
+4. **No over-payment** — `Σ payout ≤ coveredAmount` in both `W ≤ C` and `W > C` branches; the
+   remainder returns to the pool.
+5. **No double-claim** — `processedSurrenders[nullifier]` (contract-level) + the vault's burn.
+6. **No surrender-proof front-run harm** — funds always go to the owner-chosen `payoutAddr`
+   regardless of who relays the proof.
+7. **Post-deficit deposits excluded** — `eligibleBlock = depositBlock + delay` < `ev.height`
+   required.
+8. **Self-dealing bar** — `owner != ev.deficitUser`.
+9. **Solvency** — `sweep` cannot drain principal/reserve (`totalPrincipal + totalReserve`
+   bound); no premiums can mint unbacked value; `finalizeEvent` is reentrancy-safe (CEI).
+10. **Burn-then-miss-window (documented residual)** — surrender burns irreversibly; if the
+    surrender proof is not claimed before `expiryBlock`, the position is forfeited with no
+    payout. Not fully closable cross-chain; disclosed in README; the demo uses a comfortable
+    window.
+
+## 7. Security notes (documented limits)
 
 - The claim window is a **claim deadline**, not a coverage window: after it closes, unclaimed
   coverage returns to the pool. The window is owner-configurable.
-- `finalizeEvent` iterates registered claimants; gas grows linearly with claimant count. A
-  production deployment should bound this (batch finalization) — the demo is fine with
-  reasonable participant counts.
+- `finalizeEvent` iterates registered surrenders; gas grows linearly with surrender count. A
+  production deployment should bound this (batch finalization) — the demo is fine.
 - The pool token is a mock (MockUSD) for testnets; mainnet would use an audited stablecoin.
 - The owner can pause the contract and sweep non-pool tokens; the pool token itself can only be
-  swept up to the unreserved, unwithdrawable remainder.
+  swept up to the balance above `totalPrincipal + totalReserve`.
+- `eligibilityDelayBlocks` is 0 in the demo; production should set ≥ a few minutes of blocks to
+  defeat mempool front-running of a visible deficit.

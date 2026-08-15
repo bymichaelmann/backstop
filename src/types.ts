@@ -58,11 +58,28 @@ export interface LiquidationCallEvent {
   receiveAToken: boolean;
 }
 
+/** A decoded InsuredVault `PositionSurrendered` event (the claim capability). */
+export interface PositionSurrenderedEvent {
+  txHash: string;
+  blockNumber: number;
+  log: LogFixture;
+  nullifier: string;
+  policyId: string;
+  deficitBlock: bigint;
+  deficitTxIndex: bigint;
+  owner: string;
+  principal: bigint;
+  eligibleBlock: bigint;
+  payoutAddr: string;
+}
+
 /** On-chain market view (mirrors Backstop.getMarket). */
 export interface MarketView {
   registered: boolean;
   chainKey: bigint;
   sourcePool: string;
+  vault: string;
+  policyId: string;
   capacity: bigint;
   committed: bigint;
   losses: bigint;
@@ -79,7 +96,12 @@ export interface CoverageEventView {
   amountCreated: bigint;
   coveredAmount: bigint;
   claimedAmount: bigint;
-  totalProvenSupply: bigint;
+  totalSurrendered: bigint;
   expiryBlock: bigint;
   finalized: boolean;
+}
+
+/** On-chain underwriter view (mirrors Backstop.getUnderwriter). */
+export interface UnderwriterView {
+  principal: bigint;
 }

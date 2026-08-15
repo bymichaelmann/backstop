@@ -24,7 +24,7 @@ below was gathered and verified **on-chain** (CC3 testnet) before this product w
 
 - tx: `0xf62ad3115eb3dd89e28813ac59a9d1cc850048a9c064e79b2d6ae8f83eae10cb`
 - pool: `0x6Ae43d3271ff6888e7Fc43Fd7321a503ff738951` (the Aave V3 Sepolia POOL)
-- block `11452567`, txIndex `73`; the event
+- block `11460759` (= the attested header), txIndex `73`; the event
   `LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed
   user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool
   receiveAToken)` fired in that tx.

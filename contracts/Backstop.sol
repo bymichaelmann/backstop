@@ -62,25 +62,28 @@ library MathLib {
 /// than the debt), ANYONE submits the Attestcoin inclusion proof of that Ethereum transaction.
 /// The BlockProver precompile (0x…0FD2) verifies the proof in-band, the contract decodes the
 /// event from the receipt logs (EvmV1) and commits a payout from the underwriter pool to the
-/// market's depositors — in the same transaction.
+/// market's depositors.
+///
+/// # Claim model: Attested Surrender Receipts (Approach I)
+/// Depositors deposit through an immutable `InsuredVault` on the source chain that supplies to
+/// Aave and mints a NON-TRANSFERABLE receipt. To claim, the depositor *surrenders* the
+/// receipt — the vault burns it irreversibly and emits `PositionSurrendered`. Backstop pays
+/// only against an Attestcoin proof of that surrender (see `claimSurrender`).
+///
+/// Why not claim-by-`Supply`-event? The Attestcoin precompile proves transaction inclusion, not
+/// account state — a past `Supply` event proves a *flow*, not a *balance at the deficit block*,
+/// and was exploitable by exited/flash/recycled positions. A burned/withdrawn/never-held
+/// position has no live receipt to surrender, so those attack classes are closed by
+/// construction. See README "Auto red-teaming" for the full story.
 ///
 /// # No oracle, no committee, no vote
-/// The ONLY external input is an Ethereum transaction proven by STARK-style inclusion +
+/// The ONLY external inputs are Ethereum transactions proven by STARK-style inclusion +
 /// continuity proofs against the Creditcoin attestation chain. There is no price feed at any
-/// point: inception, premium, trigger, payout.
+/// point: inception, trigger, payout.
 ///
 /// # Self-dealing is closed structurally
-/// The borrower who caused the deficit (the `user` of `DeficitCreated`) can never be a
-/// beneficiary. A depositor claims by proving — with a SECOND inclusion proof — that they
-/// supplied the insured asset to the Aave pool BEFORE the deficit block (`Supply` log with
-/// `onBehalfOf == claimant`, block height < deficit height).
-///
-/// # Snapshot model
-/// Live aToken balances are not readable cross-chain, so the "who was a depositor at the
-/// snapshot block" question is answered the only way that is provable end-to-end: each
-/// claimant proves their individual `Supply` event that predates the deficit. Pro-rata shares
-/// are computed against the total proven supply (fully on-chain, deterministic). Claimants
-/// claim within a window; afterwards the remaining coverage is released back to the pool.
+/// The borrower who caused the deficit (the `user` of `DeficitCreated`) can never be paid,
+/// even if they held a vault position (`claimSurrender` check (6)).
 contract Backstop {
     using MathLib for uint256;
 
@@ -88,15 +91,12 @@ contract Backstop {
 
     /// @notice Attestcoin / USC block-prover precompile (CC3 testnet & mainnet).
     address public constant VERIFIER_ADDRESS = 0x0000000000000000000000000000000000000FD2;
-    /// @notice Approximate blocks per year at 12s blocks.
-    uint256 public constant BLOCKS_PER_YEAR = 2_102_400;
-    /// @notice Upper bound on an underwriter's annual premium rate (10_000 bps = 100% APY).
-    uint256 public constant MAX_PREMIUM_RATE_BPS = 10_000;
     /// @notice Event signature: `DeficitCreated(address indexed user, address indexed debtAsset, uint256 amountCreated)`.
     bytes32 public constant DEFICIT_CREATED_SIG =
         keccak256("DeficitCreated(address,address,uint256)");
-    /// @notice Event signature: `Supply(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referralCode)`.
-    bytes32 public constant SUPPLY_SIG = keccak256("Supply(address,address,address,uint256,uint16)");
+    /// @notice Event signature: `PositionSurrendered(bytes32 indexed nullifier, bytes32 indexed policyId, uint64 deficitBlock, uint64 deficitTxIndex, address indexed owner, uint256 principal, uint64 eligibleBlock, address payoutAddr)`.
+    bytes32 public constant POSITION_SURRENDERED_SIG =
+        keccak256("PositionSurrendered(bytes32,bytes32,uint64,uint64,address,uint256,uint64,address)");
 
     // ==================================================================== state
 
@@ -121,7 +121,9 @@ contract Backstop {
     struct Market {
         bool registered;
         uint64 chainKey;
-        address sourcePool;
+        address sourcePool; // emitter of DeficitCreated (the Aave pool)
+        address vault; // emitter of PositionSurrendered (the InsuredVault)
+        bytes32 policyId; // must equal vault.policyId()
         uint256 capacity; // total underwriter principal
         uint256 committed; // Σ coveredAmount over open (non-finalized) events
         uint256 losses; // Σ paid out to claimants (permanent)
@@ -131,21 +133,24 @@ contract Backstop {
     /// @notice debtAsset => market (the market key is the insured asset).
     mapping(address => Market) public markets;
 
+    struct SurrenderRecord {
+        address payoutAddr;
+        uint256 principal;
+    }
+
     struct CoverageEvent {
         uint64 chainKey;
         uint64 height; // snapshot block: the deficit transaction's block
-        uint64 txIndex;
+        uint64 txIndex; // + height → unique deficit identity
         address debtAsset;
         address deficitUser; // the borrower — structurally barred from claiming
         uint256 amountCreated; // the deficit amount reported by Aave
         uint256 coveredAmount; // what Backstop committed (capped by available coverage)
         uint256 claimedAmount; // distributed so far
-        uint256 totalProvenSupply; // Σ registered supplier amounts (frozen at finalize)
+        uint256 totalSurrendered; // W, frozen at finalize
         uint256 expiryBlock;
         bool finalized;
-        address[] claimants; // registered claimants (for the finalize sweep)
-        // claimant => registered proven supply
-        mapping(address => uint256) claimantSupply;
+        SurrenderRecord[] surrenders; // for the finalize sweep
     }
 
     /// @notice Coverage events, id = index in this array.
@@ -153,19 +158,25 @@ contract Backstop {
 
     struct Underwriter {
         uint256 principal;
-        uint256 premiumRateBps;
-        uint256 lastUpdateBlock;
-        uint256 premiumAccrued;
     }
 
     /// @notice underwriter => debtAsset => position.
     mapping(address => mapping(address => Underwriter)) public underwriters;
 
-    /// @notice Replay protection for proven deficit queries: keccak(chainKey, height, txIndex).
+    /// @notice Replay protection for proven deficit queries:
+    ///         keccak256(abi.encode(chainKey, keccak256(encodedTransaction))) — intrinsic to the
+    ///         transaction bytes, so the same tx can never be processed twice.
     mapping(bytes32 => bool) public processedQueries;
 
-    /// @notice Replay protection for claims: keccak(eventId, chainKey, height, txIndex, claimant).
-    mapping(bytes32 => bool) public processedClaims;
+    /// @notice Replay protection for surrendered receipts: nullifier => claimed (contract-level,
+    ///         NOT per-event — a receipt is claimable exactly once, ever).
+    mapping(bytes32 => bool) public processedSurrenders;
+
+    /// @notice Σ over all markets of open-event covered amounts (I5 — replaces the O(events) loop).
+    uint256 public totalReserve;
+
+    /// @notice Σ underwriter principal across all markets (I3 — sweep can never touch it).
+    uint256 public totalPrincipal;
 
     // ==================================================================== events
 
@@ -179,21 +190,24 @@ contract Backstop {
         uint256 amountCreated,
         uint256 coveredAmount
     );
-    event ClaimProcessed(
+    event SurrenderRegistered(
         uint256 indexed eventId,
-        address indexed claimant,
-        uint256 supplyAmount,
+        bytes32 indexed nullifier,
+        address indexed payoutAddr,
+        uint256 principal
+    );
+    event ClaimPaid(
+        uint256 indexed eventId,
+        address indexed payoutAddr,
+        uint256 principal,
         uint256 payoutAmount
     );
-    event SupplyProven(uint256 indexed eventId, address indexed claimant, uint256 supplyAmount);
     event EventFinalized(uint256 indexed eventId, uint256 releasedAmount);
-    event MarketRegistered(address indexed debtAsset, uint64 chainKey, address sourcePool);
+    event MarketRegistered(address indexed debtAsset, uint64 chainKey, address sourcePool, address vault, bytes32 policyId);
     event MarketDeregistered(address indexed debtAsset);
     event SourcePoolSet(uint64 indexed chainKey, address sourcePool);
     event Underwritten(address indexed underwriter, address indexed debtAsset, uint256 amount);
     event UnderwritingWithdrawn(address indexed underwriter, address indexed debtAsset, uint256 amount);
-    event PremiumRateSet(address indexed underwriter, address indexed debtAsset, uint256 rateBps);
-    event PremiumsWithdrawn(address indexed underwriter, address indexed debtAsset, uint256 amount);
     event Paused(address account);
     event Unpaused(address account);
     event ClaimWindowSet(uint256 window);
@@ -247,12 +261,35 @@ contract Backstop {
         emit SourcePoolSet(chainKey, pool);
     }
 
-    /// @notice Register an insurable market keyed by its debt asset.
-    function registerMarket(address debtAsset, uint64 chainKey, address sourcePool_) external onlyOwner {
-        require(debtAsset != address(0), "Backstop: zero debtAsset");
-        require(sourcePool_ != address(0), "Backstop: zero pool");
-        markets[debtAsset] = Market({registered: true, chainKey: chainKey, sourcePool: sourcePool_, capacity: 0, committed: 0, losses: 0, reserve: 0});
-        emit MarketRegistered(debtAsset, chainKey, sourcePool_);
+    /// @notice Register an insurable market keyed by its debt asset. IMMUTABLE per epoch: a
+    ///         registered market cannot be re-registered while registered (deregister first).
+    ///         `policyId_` must equal the InsuredVault's `policyId()`; it is computed as
+    ///         keccak256(abi.encode(chainKey, sourcePool, debtAsset)) — no vault address inside,
+    ///         which avoids the deploy circular dependency (the vault needs policyId at
+    ///         construction). Re-registering after `deregisterMarket` with a NEW vault + NEW
+    ///         policyId is the intended way to roll an epoch (old receipts fail the policyId
+    ///         check and cannot claim against the new epoch).
+    function registerMarket(
+        address debtAsset,
+        uint64 chainKey,
+        address sourcePool_,
+        address vault_,
+        bytes32 policyId_
+    ) external onlyOwner {
+        require(debtAsset != address(0) && sourcePool_ != address(0) && vault_ != address(0), "Backstop: zero");
+        require(!markets[debtAsset].registered, "Backstop: already registered"); // immutability within an epoch
+        markets[debtAsset] = Market({
+            registered: true,
+            chainKey: chainKey,
+            sourcePool: sourcePool_,
+            vault: vault_,
+            policyId: policyId_,
+            capacity: 0,
+            committed: 0,
+            losses: 0,
+            reserve: 0
+        });
+        emit MarketRegistered(debtAsset, chainKey, sourcePool_, vault_, policyId_);
     }
 
     function deregisterMarket(address debtAsset) external onlyOwner {
@@ -262,11 +299,14 @@ contract Backstop {
     }
 
     /// @notice Rescue mis-sent tokens (owner only). The pool token itself can be swept only up to
-    ///         the amount that is neither reserved for open coverage nor owed to underwriters.
+    ///         the amount that is neither underwriter principal nor reserved for open coverage —
+    ///         principal and reserve can never be drained (I3).
     function sweep(address token, address to, uint256 amount) external onlyOwner {
         require(to != address(0), "Backstop: zero to");
         if (token == poolToken) {
-            uint256 available = IERC20Minimal(poolToken).balanceOf(address(this)) - _totalReserve();
+            uint256 obligations = totalPrincipal + totalReserve;
+            uint256 bal = IERC20Minimal(poolToken).balanceOf(address(this));
+            uint256 available = bal > obligations ? bal - obligations : 0;
             require(amount <= available, "Backstop: sweep would break coverage");
         }
         IERC20Minimal(token).transfer(to, amount);
@@ -275,38 +315,17 @@ contract Backstop {
 
     // ==================================================================== underwriters
 
-    /// @notice Deposit capacity into a market. Premiums accrue linearly per block on principal.
+    /// @notice Deposit capacity into a market. v1 has NO on-chain fee/yield model (see README
+    ///         disclosures): underwriters provide capital without earning yield in v1.
     function underwrite(address debtAsset, uint256 amount) external whenNotPaused {
         require(amount > 0, "Backstop: zero amount");
         Market storage m = _requireMarket(debtAsset);
-        _accrue(msg.sender, debtAsset);
         Underwriter storage u = underwriters[msg.sender][debtAsset];
         u.principal += amount;
+        totalPrincipal += amount;
         m.capacity += amount;
         require(IERC20Minimal(poolToken).transferFrom(msg.sender, address(this), amount), "Backstop: transfer failed");
         emit Underwritten(msg.sender, debtAsset, amount);
-    }
-
-    /// @notice Set the annual premium rate (bps) for the caller's own capacity in a market.
-    function setPremiumRate(address debtAsset, uint256 rateBps) external {
-        require(markets[debtAsset].registered, "Backstop: not registered");
-        require(rateBps <= MAX_PREMIUM_RATE_BPS, "Backstop: rate too high");
-        _accrue(msg.sender, debtAsset);
-        underwriters[msg.sender][debtAsset].premiumRateBps = rateBps;
-        emit PremiumRateSet(msg.sender, debtAsset, rateBps);
-    }
-
-    /// @notice Withdraw accrued premiums (claims and open coverage have priority over the pool
-    ///         balance, enforced by the reserve check).
-    function withdrawPremiums(address debtAsset) external whenNotPaused {
-        _accrue(msg.sender, debtAsset);
-        Underwriter storage u = underwriters[msg.sender][debtAsset];
-        uint256 amount = u.premiumAccrued;
-        require(amount > 0, "Backstop: nothing accrued");
-        _checkLiquidity(amount);
-        u.premiumAccrued = 0;
-        require(IERC20Minimal(poolToken).transfer(msg.sender, amount), "Backstop: transfer failed");
-        emit PremiumsWithdrawn(msg.sender, debtAsset, amount);
     }
 
     /// @notice Withdraw unexposed principal. Capacity backing open coverage (or already lost to
@@ -314,12 +333,12 @@ contract Backstop {
     function withdrawUnderwriting(address debtAsset, uint256 amount) external whenNotPaused {
         require(amount > 0, "Backstop: zero amount");
         Market storage m = _requireMarket(debtAsset);
-        _accrue(msg.sender, debtAsset);
         Underwriter storage u = underwriters[msg.sender][debtAsset];
         uint256 free = _freePrincipal(u.principal, m);
         require(amount <= free, "Backstop: principal is exposed");
         _checkLiquidity(amount);
         u.principal -= amount;
+        totalPrincipal -= amount;
         m.capacity -= amount;
         require(IERC20Minimal(poolToken).transfer(msg.sender, amount), "Backstop: transfer failed");
         emit UnderwritingWithdrawn(msg.sender, debtAsset, amount);
@@ -344,7 +363,11 @@ contract Backstop {
 
         uint64 txIndex = _verifyTx(chainKey, blockHeight, encodedTransaction, merkleRoot, siblings, lowerEndpointDigest, continuityRoots);
 
-        bytes32 queryKey = keccak256(abi.encode(chainKey, blockHeight, txIndex));
+        // Intrinsic replay key: bound to the transaction bytes themselves, so the same tx can
+        // never be processed twice even if the prover re-serves it at a different index.
+        // Set before the loop; if the loop reverts the whole tx reverts (state rolls back), so
+        // setting it early is safe.
+        bytes32 queryKey = keccak256(abi.encode(chainKey, keccak256(encodedTransaction)));
         require(!processedQueries[queryKey], "Backstop: already processed");
         processedQueries[queryKey] = true;
 
@@ -365,7 +388,9 @@ contract Backstop {
             require(m.chainKey == chainKey, "Backstop: market on wrong chain");
             require(m.sourcePool == sourcePool, "Backstop: market pool mismatch");
 
-            uint256 coveredAmount = amountCreated < _availableCoverage(m) ? amountCreated : _availableCoverage(m);
+            // M8: cache the available coverage once per event.
+            uint256 avail = _availableCoverage(m);
+            uint256 coveredAmount = amountCreated < avail ? amountCreated : avail;
             require(coveredAmount > 0, "Backstop: no coverage available");
 
             uint256 eventId = events.length;
@@ -381,23 +406,27 @@ contract Backstop {
 
             m.committed += coveredAmount;
             m.reserve += coveredAmount;
+            totalReserve += coveredAmount; // I5: counter instead of O(events) loop
 
             emit DeficitProven(eventId, chainKey, blockHeight, txIndex, debtAsset, deficitUser, amountCreated, coveredAmount);
         }
     }
 
-    // ==================================================================== claims
+    // ==================================================================== surrender claims
 
-    /// @notice Prove (with a second inclusion proof) that `msg.sender` supplied the insured asset
-    ///         to the Aave pool before the deficit block, and register their pro-rata claim.
-    ///         Registration is only possible inside the claim window. Once the window closes,
-    ///         `finalizeEvent` distributes each registered claimant's exact share
-    ///         (supply / total proven supply × covered amount) in one deterministic sweep — the
-    ///         denominator is frozen, so nobody can game the order of claims.
-    function claim(
+    /// @notice Prove — with a second inclusion proof — that a `PositionSurrendered` log was
+    ///         emitted by the registered InsuredVault, tied to exactly this deficit, and
+    ///         register the receipt owner's payout. Registration is only possible inside the
+    ///         claim window; once it closes, `finalizeEvent` distributes every registered
+    ///         surrender's share in one deterministic sweep (the denominator W is frozen).
+    ///
+    ///         Anti-front-run: `payoutAddr` is fixed by the receipt owner inside
+    ///         `vault.surrender()` and embedded in the vault-emitted log, so ANYONE may relay
+    ///         the proof — funds always go to `payoutAddr`.
+    function claimSurrender(
         uint256 eventId,
         uint64 chainKey,
-        uint64 blockHeight,
+        uint64 blockHeight, // ⚠ the SURRENDER tx's block, NOT the deficit block
         bytes calldata encodedTransaction,
         bytes32 merkleRoot,
         ProofSibling[] calldata siblings,
@@ -405,64 +434,82 @@ contract Backstop {
         bytes32[] calldata continuityRoots
     ) external whenNotPaused {
         CoverageEvent storage ev = events[eventId];
-        require(!ev.finalized, "Backstop: event finalized");
-        require(block.number <= ev.expiryBlock, "Backstop: claim window closed");
-        require(ev.chainKey == chainKey, "Backstop: wrong chain");
-        require(blockHeight < ev.height, "Backstop: supply must predate deficit");
-
-        // Self-dealing is closed structurally: the borrower who caused the deficit can never claim.
-        require(msg.sender != ev.deficitUser, "Backstop: deficit user cannot claim");
-
-        uint64 txIndex = _verifyTx(chainKey, blockHeight, encodedTransaction, merkleRoot, siblings, lowerEndpointDigest, continuityRoots);
-
-        bytes32 claimKey = keccak256(abi.encode(eventId, chainKey, blockHeight, txIndex, msg.sender));
-        require(!processedClaims[claimKey], "Backstop: claim already processed");
-        processedClaims[claimKey] = true;
+        require(!ev.finalized, "Backstop: finalized");
+        require(block.number <= ev.expiryBlock, "Backstop: window closed");
+        require(chainKey == ev.chainKey, "Backstop: wrong chain");
 
         Market storage m = _requireMarket(ev.debtAsset);
-        uint256 supplyAmount = _findSupplyAmount(m.sourcePool, ev.debtAsset, encodedTransaction);
 
-        if (ev.claimantSupply[msg.sender] == 0) {
-            ev.claimants.push(msg.sender);
+        // verify the surrender tx inclusion (same precompile path as submitDeficitProof)
+        _verifyTx(chainKey, blockHeight, encodedTransaction, merkleRoot, siblings, lowerEndpointDigest, continuityRoots);
+        EvmV1Decoder.ReceiptFields memory receipt = _decodeReceipt(encodedTransaction); // requires receiptStatus == 1
+        EvmV1Decoder.LogEntry[] memory logs = EvmV1Decoder.getLogsByEventSignature(receipt, POSITION_SURRENDERED_SIG);
+        require(logs.length > 0, "Backstop: no PositionSurrendered");
+
+        bool matched;
+        for (uint256 i = 0; i < logs.length; i++) {
+            EvmV1Decoder.LogEntry memory log = logs[i];
+            if (log.address_ != m.vault) continue; // (1) emitter must be the registered vault
+            if (log.topics.length < 4) continue;
+            bytes32 nullifier = log.topics[1];
+            bytes32 pid = log.topics[2];
+            address sOwner = address(uint160(uint256(log.topics[3])));
+            (uint64 deficitBlock, uint64 deficitTxIndex, uint256 principal, uint64 eligibleBlock, address payoutAddr)
+                = abi.decode(log.data, (uint64, uint64, uint256, uint64, address));
+
+            if (pid != m.policyId) continue; // (2) policy/epoch binding
+            if (deficitBlock != ev.height) continue; // (3) THIS deficit's block
+            if (deficitTxIndex != ev.txIndex) continue; // (4) + tx position → unique deficit identity
+            require(eligibleBlock < ev.height, "Backstop: position not before deficit"); // (5) snapshot soundness
+            require(sOwner != ev.deficitUser, "Backstop: deficit user cannot claim"); // (6) self-dealing bar
+            require(payoutAddr != address(0) && principal > 0, "Backstop: bad surrender");
+            require(!processedSurrenders[nullifier], "Backstop: surrender already claimed"); // (7) replay
+            processedSurrenders[nullifier] = true;
+
+            ev.surrenders.push(SurrenderRecord(payoutAddr, principal));
+            ev.totalSurrendered += principal;
+            matched = true;
+            emit SurrenderRegistered(eventId, nullifier, payoutAddr, principal);
         }
-        ev.claimantSupply[msg.sender] += supplyAmount;
-        ev.totalProvenSupply += supplyAmount;
-
-        emit SupplyProven(eventId, msg.sender, supplyAmount);
+        require(matched, "Backstop: no matching surrender");
     }
 
-    /// @notice After the claim window, distribute every registered claimant's pro-rata share and
-    ///         release any unclaimed remainder back to the pool. Anyone can call — payouts are
-    ///         deterministic (frozen denominator) and the release only reduces the reserve.
+    /// @notice After the claim window, distribute every registered surrender's share and release
+    ///         any remainder back to the pool. Anyone can call — payouts are deterministic
+    ///         (frozen W) and the release only reduces the reserve.
+    ///         Math guarantees: if W <= C, Σ payout = W ≤ C; if W > C, Σ mulDiv(C, p_i, W) ≤ C
+    ///         (round-down). Never pays more than C. `finalized` is set BEFORE any transfer, so
+    ///         re-entrant finalize reverts (I4).
     function finalizeEvent(uint256 eventId) external {
         CoverageEvent storage ev = events[eventId];
         require(!ev.finalized, "Backstop: already finalized");
         require(block.number > ev.expiryBlock, "Backstop: window still open");
         Market storage m = _requireMarket(ev.debtAsset);
 
-        uint256 total = ev.totalProvenSupply;
-        uint256 distributed;
-        if (total > 0) {
-            uint256 n = ev.claimants.length;
-            for (uint256 i = 0; i < n; i++) {
-                address claimant = ev.claimants[i];
-                uint256 s = ev.claimantSupply[claimant];
-                if (s == 0) continue;
-                uint256 payout = ev.coveredAmount.mulDiv(s, total);
-                if (payout == 0) continue;
-                ev.claimedAmount += payout;
-                m.losses += payout;
-                distributed += payout;
-                require(IERC20Minimal(poolToken).transfer(claimant, payout), "Backstop: transfer failed");
-                emit ClaimProcessed(eventId, claimant, s, payout);
-            }
-        }
+        uint256 C = ev.coveredAmount;
+        uint256 W = ev.totalSurrendered;
 
-        uint256 released = ev.coveredAmount - distributed;
+        // ---- EFFECTS FIRST (before any transfer) ----
         ev.finalized = true;
-        m.committed -= ev.coveredAmount;
-        m.reserve -= ev.coveredAmount;
-        emit EventFinalized(eventId, released);
+        m.committed -= C;
+        m.reserve -= C;
+        totalReserve -= C;
+
+        uint256 distributed;
+        uint256 n = ev.surrenders.length;
+        // ev.finalized is already true, so a re-entrant finalize reverts; per-item transfer after
+        // that item's accounting is therefore safe.
+        for (uint256 i = 0; i < n; i++) {
+            uint256 p = ev.surrenders[i].principal;
+            uint256 payout = W <= C ? p : MathLib.mulDiv(C, p, W); // cap to principal when coverage suffices
+            if (payout == 0) continue;
+            distributed += payout;
+            m.losses += payout;
+            ev.claimedAmount += payout;
+            require(IERC20Minimal(poolToken).transfer(ev.surrenders[i].payoutAddr, payout), "Backstop: transfer");
+            emit ClaimPaid(eventId, ev.surrenders[i].payoutAddr, p, payout);
+        }
+        emit EventFinalized(eventId, C - distributed); // remainder released back to the pool
     }
 
     // ==================================================================== views
@@ -482,7 +529,7 @@ contract Backstop {
             amountCreated: ev.amountCreated,
             coveredAmount: ev.coveredAmount,
             claimedAmount: ev.claimedAmount,
-            totalProvenSupply: ev.totalProvenSupply,
+            totalSurrendered: ev.totalSurrendered,
             expiryBlock: ev.expiryBlock,
             finalized: ev.finalized
         });
@@ -494,6 +541,8 @@ contract Backstop {
             registered: m.registered,
             chainKey: m.chainKey,
             sourcePool: m.sourcePool,
+            vault: m.vault,
+            policyId: m.policyId,
             capacity: m.capacity,
             committed: m.committed,
             losses: m.losses,
@@ -503,25 +552,11 @@ contract Backstop {
 
     function getUnderwriter(address who, address debtAsset) external view returns (UnderwriterView memory) {
         Underwriter storage u = underwriters[who][debtAsset];
-        return UnderwriterView({
-            principal: u.principal,
-            premiumRateBps: u.premiumRateBps,
-            lastUpdateBlock: u.lastUpdateBlock,
-            premiumAccrued: u.premiumAccrued
-        });
+        return UnderwriterView({principal: u.principal});
     }
 
     function availableCoverage(address debtAsset) external view returns (uint256) {
         return _availableCoverage(markets[debtAsset]);
-    }
-
-    /// @notice Claimant's proven supply for an event (view).
-    function claimantSupplyOf(uint256 eventId, address claimant) external view returns (uint256) {
-        return events[eventId].claimantSupply[claimant];
-    }
-
-    function totalReserve() external view returns (uint256) {
-        return _totalReserve();
     }
 
     // ==================================================================== internals
@@ -535,7 +570,7 @@ contract Backstop {
         uint256 amountCreated;
         uint256 coveredAmount;
         uint256 claimedAmount;
-        uint256 totalProvenSupply;
+        uint256 totalSurrendered;
         uint256 expiryBlock;
         bool finalized;
     }
@@ -544,6 +579,8 @@ contract Backstop {
         bool registered;
         uint64 chainKey;
         address sourcePool;
+        address vault;
+        bytes32 policyId;
         uint256 capacity;
         uint256 committed;
         uint256 losses;
@@ -552,9 +589,6 @@ contract Backstop {
 
     struct UnderwriterView {
         uint256 principal;
-        uint256 premiumRateBps;
-        uint256 lastUpdateBlock;
-        uint256 premiumAccrued;
     }
 
     struct ProofSibling {
@@ -602,35 +636,6 @@ contract Backstop {
         return receipt;
     }
 
-    /// @notice Extract the claimant's own supply amount for the insured asset from a Supply-proof
-    ///         receipt. topics[1] = reserve, topics[2] = onBehalfOf, topics[3] = referralCode;
-    ///         data = abi.encode(address user, uint256 amount).
-    function _findSupplyAmount(
-        address sourcePool,
-        address debtAsset,
-        bytes calldata encodedTransaction
-    ) internal view returns (uint256 supplyAmount) {
-        EvmV1Decoder.ReceiptFields memory receipt = _decodeReceipt(encodedTransaction);
-        EvmV1Decoder.LogEntry[] memory logs = EvmV1Decoder.getLogsByEventSignature(receipt, SUPPLY_SIG);
-        require(logs.length > 0, "Backstop: no Supply event");
-        bool found;
-        for (uint256 i = 0; i < logs.length; i++) {
-            EvmV1Decoder.LogEntry memory log = logs[i];
-            if (log.address_ != sourcePool) continue;
-            if (log.topics.length < 3) continue;
-            address reserve = address(uint160(uint256(log.topics[1])));
-            address onBehalfOf = address(uint160(uint256(log.topics[2])));
-            if (reserve != debtAsset) continue;
-            if (onBehalfOf != msg.sender) continue;
-            (, uint256 amount) = abi.decode(log.data, (address, uint256));
-            require(amount > 0, "Backstop: zero supply");
-            supplyAmount = amount;
-            found = true;
-            break;
-        }
-        require(found, "Backstop: no matching supply");
-    }
-
     function _requireMarket(address debtAsset) internal view returns (Market storage) {
         Market storage m = markets[debtAsset];
         require(m.registered, "Backstop: market not registered");
@@ -638,24 +643,22 @@ contract Backstop {
     }
 
     /// @notice Coverage the pool can still commit to: capacity minus open commitments, bounded by
-    ///         the liquidity actually in the pool (claims must always be payable).
+    ///         the liquidity actually in the pool (claims must always be payable). Uses the
+    ///         `totalReserve` counter (I5 — no O(events) loop).
     function _availableCoverage(Market storage m) internal view returns (uint256) {
         uint256 byCapacity = m.capacity - m.committed;
-        uint256 byLiquidity = IERC20Minimal(poolToken).balanceOf(address(this)) - _totalReserve();
+        uint256 byLiquidity = _freeLiquidity();
         return byCapacity < byLiquidity ? byCapacity : byLiquidity;
     }
 
-    /// @notice Σ over open events of (coveredAmount - claimedAmount).
-    function _totalReserve() internal view returns (uint256 reserve) {
-        uint256 n = events.length;
-        for (uint256 i = 0; i < n; i++) {
-            CoverageEvent storage ev = events[i];
-            if (!ev.finalized) reserve += ev.coveredAmount - ev.claimedAmount;
-        }
+    /// @notice Pool balance not reserved for open coverage events (I5 counter).
+    function _freeLiquidity() internal view returns (uint256) {
+        uint256 bal = IERC20Minimal(poolToken).balanceOf(address(this));
+        return bal > totalReserve ? bal - totalReserve : 0;
     }
 
     function _checkLiquidity(uint256 amount) internal view {
-        require(IERC20Minimal(poolToken).balanceOf(address(this)) - _totalReserve() >= amount, "Backstop: pool illiquid");
+        require(_freeLiquidity() >= amount, "Backstop: pool illiquid");
     }
 
     /// @notice Principal not backing open coverage or already-lost claims.
@@ -664,24 +667,6 @@ contract Backstop {
         if (exposure == 0) return principal;
         uint256 share = principal.mulDiv(exposure, m.capacity);
         return share >= principal ? 0 : principal - share;
-    }
-
-    /// @notice Per-block linear premium accrual on the underwriter's principal at their rate.
-    function _accrue(address underwriter, address debtAsset) internal {
-        Underwriter storage u = underwriters[underwriter][debtAsset];
-        uint256 current = block.number;
-        if (u.lastUpdateBlock == 0) {
-            u.lastUpdateBlock = current;
-            return;
-        }
-        if (u.principal == 0 || u.premiumRateBps == 0 || current <= u.lastUpdateBlock) {
-            u.lastUpdateBlock = current;
-            return;
-        }
-        uint256 dt = current - u.lastUpdateBlock;
-        // overflow-safe: mulDiv(principal, rateBps*dt, BLOCKS_PER_YEAR*10_000)
-        u.premiumAccrued += u.principal.mulDiv(u.premiumRateBps * dt, BLOCKS_PER_YEAR * 10_000);
-        u.lastUpdateBlock = current;
     }
 }
 

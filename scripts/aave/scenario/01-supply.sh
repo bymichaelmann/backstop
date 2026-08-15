@@ -9,10 +9,16 @@
 #
 # What this stage does (all as the MAIN wallet = deployer/depositor/liquidator):
 #   1. mint mock USDC to MAIN,
-#   2. approve the Pool to pull MAIN's USDC,
-#   3. MAIN supplies 1,000,000 USDC (this is the depositor liquidity the Backstop later covers),
+#   2. approve the InsuredVault to pull MAIN's USDC,
+#   3. MAIN deposits 1,000,000 USDC through the InsuredVault (this is the depositor liquidity
+#      the Backstop later covers; the vault supplies to Aave and mints a non-transferable
+#      receipt — the receipt id printed here is the claim capability),
 #   4. fund the fresh borrower account with a little Sepolia ETH for gas,
 #   5. mint mock collateral (MCOL) to the borrower.
+#
+# NOTE: the standalone scenario is superseded by scripts/full-live-loop.ts, which drives the
+# same steps (deposit → deficit → surrender → claim) in one process. This script exists for
+# manual stage-by-stage reproduction.
 #
 # ALL addresses + RPC come from env vars (defaults = the reference-run values). No secrets are
 # hardcoded: the main key is read at runtime from $SEPOLIA_PRIVATE_KEY, or from the file at
@@ -24,6 +30,7 @@ RPC="${SEPOLIA_RPC:-https://ethereum-sepolia-rpc.publicnode.com}"
 POOL="${AAVE_POOL:-0x5AD28d41589Eb7843D738Ef3b1c52A701F7A63C0}"
 USDC="${MOCK_USDC:-0x98Fcde5E98980Fdf3877E699a12925e7f14B9032}"
 COLL="${MOCK_COLLATERAL:-0x684D65cEad1b7EB5D64646D7a3133B4Ca4024274}"
+VAULT="${VAULT_ADDRESS:?export VAULT_ADDRESS=0x... (InsuredVault on Sepolia, from deploy-vault.ts)}"
 MAIN="${MAIN_ADDRESS:-0x4039F90e1B7E5C1CBCb00D33B33FbabeF9ce0Fac}"
 BORROWER="${BORROWER_ADDRESS:-0x70A93B8a30BF898A43B2042614cC02A341c24A39}"
 
@@ -44,8 +51,8 @@ send() {
 }
 
 send MINT_USDC     "$USDC" "mint(address,uint256)" "$MAIN" "$MINT_USDC_AMOUNT"
-send APPROVE_USDC  "$USDC" "approve(address,uint256)" "$POOL" "$MAX"
-send SUPPLY        "$POOL" "supply(address,uint256,address,uint16)" "$USDC" "$SUPPLY_USDC_AMOUNT" "$MAIN" 0
+send APPROVE_VAULT "$USDC" "approve(address,uint256)" "$VAULT" "$MAX"
+send DEPOSIT       "$VAULT" "deposit(uint256)" "$SUPPLY_USDC_AMOUNT"
 send FUND_BORROWER "$BORROWER" --value "$BORROWER_FUND"
 send MINT_COLL     "$COLL" "mint(address,uint256)" "$BORROWER" "$COLLATERAL_AMOUNT"
 echo STAGE1_DONE

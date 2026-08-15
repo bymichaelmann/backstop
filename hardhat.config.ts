@@ -6,6 +6,8 @@ dotenv.config();
 
 const CC3_RPC = process.env.CC3_RPC || "https://rpc.cc3-testnet.creditcoin.network";
 const PRIVATE_KEY = process.env.PRIVATE_KEY || "";
+const SEPOLIA_RPC = process.env.SEPOLIA_RPC || "https://ethereum-sepolia-rpc.publicnode.com";
+const SEPOLIA_PRIVATE_KEY = process.env.SEPOLIA_PRIVATE_KEY || "";
 
 const config: HardhatUserConfig = {
   solidity: {
@@ -27,6 +29,11 @@ const config: HardhatUserConfig = {
       url: CC3_RPC,
       chainId: 102031,
       accounts: PRIVATE_KEY ? [PRIVATE_KEY] : [],
+    },
+    sepolia: {
+      url: SEPOLIA_RPC,
+      chainId: 11155111,
+      accounts: SEPOLIA_PRIVATE_KEY ? [SEPOLIA_PRIVATE_KEY] : [],
     },
   },
   typechain: {

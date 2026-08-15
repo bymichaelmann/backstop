@@ -750,6 +750,76 @@ describe("claimSurrender (Attested Surrender Receipts)", () => {
       expect(evXafter.amountCreated).to.equal(1_000n);
       expect(evXafter.coveredAmount).to.equal(1_000n);
     });
+
+    it("#G2c: same-asset aggregation CAPS coveredAmount at available coverage (sum > avail) and never over-commits", async () => {
+      // tiny underwrite: pool balance = capacity = 1_000n raw → _availableCoverage == 1_000n (the cap)
+      const uw = await underwriter.getAddress();
+      await fundUnderwriter(usd, backstop, uw, 1_000n);
+      await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 1_000n);
+
+      const before = await backstop.eventCount();
+      const txBytes = encodeEvmTransaction({
+        logs: [
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 800n),
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 500n),
+        ],
+      });
+      const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 3);
+      await backstop.connect(signers[0]).submitDeficitProof(
+        CHAIN_KEY,
+        proof.txHeight,
+        proof.txBytes,
+        proof.merkleProof.root,
+        proof.merkleProof.siblings,
+        proof.continuityProof.lowerEndpointDigest,
+        proof.continuityProof.roots,
+      );
+
+      expect(await backstop.eventCount()).to.equal(BigInt(before) + 1n); // ONE aggregated event
+      const ev = await backstop.coverageEvent(before);
+      expect(ev.debtAsset).to.equal(SEPOLIA_USDC);
+      expect(ev.amountCreated).to.equal(1_300n); // 800 + 500 — the FULL sum, aggregation still happens
+      expect(ev.coveredAmount).to.equal(1_000n); // the CAP — min(Σamounts, avail), NOT the sum
+
+      const m = await backstop.getMarket(SEPOLIA_USDC);
+      expect(m.committed).to.equal(1_000n); // only the capped amount is committed
+      expect(m.reserve).to.equal(1_000n); // no over-commitment beyond avail
+    });
+
+    it("#G2d: after the cap is hit, further same-asset logs hit extra == 0 — amountCreated keeps growing, coveredAmount stays capped", async () => {
+      const uw = await underwriter.getAddress();
+      await fundUnderwriter(usd, backstop, uw, 1_000n);
+      await backstop.connect(underwriter).underwrite(SEPOLIA_USDC, 1_000n);
+
+      const before = await backstop.eventCount();
+      const txBytes = encodeEvmTransaction({
+        logs: [
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 800n),
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 500n),
+          deficitCreatedLog(AAVE_SEPOLIA_POOL, await borrower.getAddress(), SEPOLIA_USDC, 400n),
+        ],
+      });
+      const proof = await makeProof(txBytes, DEFICIT_HEIGHT, 3);
+      await backstop.connect(signers[0]).submitDeficitProof(
+        CHAIN_KEY,
+        proof.txHeight,
+        proof.txBytes,
+        proof.merkleProof.root,
+        proof.merkleProof.siblings,
+        proof.continuityProof.lowerEndpointDigest,
+        proof.continuityProof.roots,
+      );
+
+      expect(await backstop.eventCount()).to.equal(BigInt(before) + 1n); // STILL one aggregated event
+      const ev = await backstop.coverageEvent(before);
+      expect(ev.debtAsset).to.equal(SEPOLIA_USDC);
+      expect(ev.amountCreated).to.equal(1_700n); // 800 + 500 + 400 — keeps aggregating past the cap
+      expect(ev.coveredAmount).to.equal(1_000n); // STILL the cap — third log hits extra == 0
+
+      const m = await backstop.getMarket(SEPOLIA_USDC);
+      expect(m.committed).to.equal(1_000n); // unchanged by the third log
+      expect(m.reserve).to.equal(1_000n); // unchanged by the third log
+    });
   });
 
   describe("hardening: §F3 epoch-roll guard (#4)", () => {
